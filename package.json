@@ -1,0 +1,11 @@
+{
+  "name": "house-pin-map",
+  "private": true,
+  "description": "House PIN map with live directions",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

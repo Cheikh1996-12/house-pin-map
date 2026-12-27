@@ -1,0 +1,2966 @@
+const STORAGE_KEY = "house-pin-map.v1";
+const SNOOZE_MS = 2 * 60 * 1000;
+
+const state = {
+  places: [],
+  settings: { defaultRadius: 50, voice: true, mode: "driving", avoidStreets: [], closures: [] },
+  gps: null,
+  preview: null,
+  editingId: null,
+  armed: false,
+  closing: false,
+  revealed: new Set(),
+  snoozed: new Map(),
+  latched: new Set(),
+  announcedKey: "",
+  destination: null,
+  routeStart: null,
+  nav: {
+    active: false,
+    route: null,
+    follow: true,
+    rerouting: false,
+    offRouteSince: 0,
+    spokenKey: "",
+    spokenSoon: "",
+    requestId: 0,
+    arrived: false,
+    routeError: false,
+    rerouteFromGps: false,
+  },
+};
+
+const els = {
+  form: document.getElementById("place-form"),
+  formTitle: document.getElementById("form-title"),
+  cancelEdit: document.getElementById("cancel-edit"),
+  name: document.getElementById("name"),
+  pin: document.getElementById("pin"),
+  notes: document.getElementById("notes"),
+  radius: document.getElementById("radius"),
+  lat: document.getElementById("lat"),
+  lng: document.getElementById("lng"),
+  useGps: document.getElementById("use-gps"),
+  armMap: document.getElementById("arm-map"),
+  armHint: document.getElementById("arm-hint"),
+  formMessage: document.getElementById("form-message"),
+  saveBtn: document.getElementById("save-btn"),
+  togglePin: document.getElementById("toggle-pin"),
+  defaultRadius: document.getElementById("default-radius"),
+  radiusReadout: document.getElementById("radius-readout"),
+  placeList: document.getElementById("place-list"),
+  emptyState: document.getElementById("empty-state"),
+  placeCount: document.getElementById("place-count"),
+  gpsStatus: document.getElementById("gps-status"),
+  nearestStatus: document.getElementById("nearest-status"),
+  arrival: document.getElementById("arrival"),
+  announcer: document.getElementById("announcer"),
+  previewBanner: document.getElementById("preview-banner"),
+  stopPreview: document.getElementById("stop-preview"),
+  recenter: document.getElementById("recenter"),
+  exportBtn: document.getElementById("export-btn"),
+  importFile: document.getElementById("import-file"),
+  addressSearch: document.getElementById("address-search"),
+  newAddress: document.getElementById("new-address"),
+  newAddressGo: document.getElementById("new-address-go"),
+  startSearch: document.getElementById("start-search"),
+  startResults: document.getElementById("start-results"),
+  useGpsStart: document.getElementById("use-gps-start"),
+  useGpsActive: document.getElementById("use-gps-active"),
+  searchStatus: document.getElementById("search-status"),
+  searchResults: document.getElementById("search-results"),
+  destinationCard: document.getElementById("destination-card"),
+  destinationName: document.getElementById("destination-name"),
+  destinationMeta: document.getElementById("destination-meta"),
+  startNav: document.getElementById("start-nav"),
+  saveDest: document.getElementById("save-dest"),
+  clearDest: document.getElementById("clear-dest"),
+  voiceToggle: document.getElementById("voice-toggle"),
+  navBanner: document.getElementById("nav-banner"),
+  navKicker: document.getElementById("nav-kicker"),
+  navDistance: document.getElementById("nav-distance"),
+  navInstruction: document.getElementById("nav-instruction"),
+  navThen: document.getElementById("nav-then"),
+  navRemaining: document.getElementById("nav-remaining"),
+  muteVoice: document.getElementById("mute-voice"),
+  endNav: document.getElementById("end-nav"),
+  langSelect: document.getElementById("lang-select"),
+  routeStart: document.getElementById("route-start"),
+  avoidSearch: document.getElementById("avoid-search"),
+  avoidAdd: document.getElementById("avoid-add"),
+  avoidCurrent: document.getElementById("avoid-current"),
+  avoidClosed: document.getElementById("avoid-closed"),
+  avoidResults: document.getElementById("avoid-results"),
+  avoidList: document.getElementById("avoid-list"),
+  avoidFinish: document.getElementById("avoid-finish"),
+  avoidCancel: document.getElementById("avoid-cancel"),
+  avoidDrawActions: document.getElementById("avoid-draw-actions"),
+  avoidHint: document.getElementById("avoid-hint"),
+};
+
+const map = L.map("map", { zoomControl: false }).setView([20, 0], 2);
+L.control.zoom({ position: "topright" }).addTo(map);
+L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+  maxZoom: 19,
+  attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>',
+}).addTo(map);
+
+const markers = new Map();
+const circles = new Map();
+let draftMarker = null;
+let userMarker = null;
+let accuracyCircle = null;
+let didCenterOnGps = false;
+let destMarker = null;
+let startMarker = null;
+let routeLine = null;
+let routeCasing = null;
+let startSearchTimer = null;
+let startSearchAbort = null;
+let searchTimer = null;
+let searchAbort = null;
+let avoidSearchTimer = null;
+let avoidSearchAbort = null;
+let lastAvoidRoute = null;
+let closureDraft = [];
+let closureLabel = "";
+let closureDraftLayer = null;
+let closureLayer = null;
+
+function distanceMeters(lat1, lng1, lat2, lng2) {
+  const R = 6371000;
+  const toRad = (deg) => (deg * Math.PI) / 180;
+  const dLat = toRad(lat2 - lat1);
+  const dLng = toRad(lng2 - lng1);
+  const a = Math.sin(dLat / 2) ** 2
+    + Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) ** 2;
+  return 2 * R * Math.asin(Math.min(1, Math.sqrt(a)));
+}
+
+function formatDistance(meters) {
+  if (meters == null || !Number.isFinite(meters)) return "—";
+  if (meters < 1000) return `${Math.round(meters)} ${t("unit.m")}`;
+  return `${(meters / 1000).toFixed(meters < 10000 ? 1 : 0)} ${t("unit.km")}`;
+}
+
+function gpsMessage() {
+  return gpsErrorKey ? t(gpsErrorKey) : "";
+}
+
+function startDisplayName(start) {
+  if (!start) return t("marker.start");
+  if (start.name && start.name !== t("start.yourLocation")) return start.name;
+  if (start.source === "gps") return t("start.yourLocation");
+  return start.name || t("marker.start");
+}
+
+function formatStreetAddress(payload) {
+  const address = payload?.address || {};
+  const streetName = address.road || address.pedestrian || address.street || address.residential || "";
+  const street = [address.house_number, streetName].filter(Boolean).join(" ");
+  const city = address.city || address.town || address.village || address.municipality || address.suburb || "";
+  const parts = [street, city].filter(Boolean);
+  if (parts.length) return parts.join(", ");
+  return String(payload?.display_name || "").trim();
+}
+
+function streetKey(name) {
+  return String(name || "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+}
+
+function streetsMatch(left, right) {
+  const a = streetKey(left);
+  const b = streetKey(right);
+  if (!a || !b) return false;
+  return a === b || a.includes(b) || b.includes(a);
+}
+
+function entranceKind(entrance) {
+  const extra = entrance?.extratags || entrance?.tags || {};
+  return String(entrance?.type || extra.entrance || "").toLowerCase();
+}
+
+function isRearEntrance(entrance) {
+  const kind = entranceKind(entrance);
+  const extra = entrance?.extratags || entrance?.tags || {};
+  const location = String(extra.location || extra["addr:door"] || extra.door || "").toLowerCase();
+  if (["service", "exit", "emergency", "garage", "loading"].includes(kind)) return true;
+  return ["rear", "back", "backyard", "alley"].includes(location);
+}
+
+function entranceRank(entrance) {
+  if (isRearEntrance(entrance)) return -1;
+  const kind = entranceKind(entrance);
+  if (kind === "main") return 5;
+  if (kind === "home") return 4;
+  if (kind === "yes" || kind === "staircase" || kind === "shop") return 3;
+  if (kind === "secondary") return 2;
+  return 1;
+}
+
+function pickFrontEntrance(entrances) {
+  if (!Array.isArray(entrances) || !entrances.length) return null;
+  return entrances
+    .map((entrance) => ({
+      entrance,
+      rank: entranceRank(entrance),
+      lat: Number(entrance.lat),
+      lng: Number(entrance.lon ?? entrance.lng),
+    }))
+    .filter((item) => item.rank > 0 && Number.isFinite(item.lat) && Number.isFinite(item.lng))
+    .sort((a, b) => b.rank - a.rank)[0] || null;
+}
+
+function resultLooksRear(payload) {
+  const extra = payload?.extratags || {};
+  const category = String(payload?.category || "").toLowerCase();
+  const type = String(payload?.type || "").toLowerCase();
+  if (category === "entrance" && isRearEntrance({ type, extratags: extra })) return true;
+  return isRearEntrance({ type: extra.entrance, extratags: extra });
+}
+
+function streetRank(tags = {}) {
+  const highway = String(tags.highway || "");
+  const service = String(tags.service || "");
+  if (tags.tunnel === "yes") return -1;
+  if (["footway", "path", "steps", "corridor", "cycleway", "bridleway", "track"].includes(highway)) return -1;
+  if (highway === "service" && ["alley", "driveway", "parking_aisle", "drive-through"].includes(service)) return 0;
+  if (highway === "service") return 1;
+  if (highway === "pedestrian") return 3;
+  if (["residential", "living_street", "unclassified", "tertiary", "secondary", "primary", "trunk", "road"].includes(highway)) return 4;
+  return 2;
+}
+
+function pointInRing(lat, lng, ring) {
+  let inside = false;
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    const yi = ring[i].lat;
+    const xi = ring[i].lng;
+    const yj = ring[j].lat;
+    const xj = ring[j].lng;
+    const crosses = ((yi > lat) !== (yj > lat)) && (lng < ((xj - xi) * (lat - yi)) / ((yj - yi) || 1e-12) + xi);
+    if (crosses) inside = !inside;
+  }
+  return inside;
+}
+
+function closestPointOnSegment(lat, lng, a, b) {
+  const originLat = lat;
+  const originLng = lng;
+  const scaleX = Math.cos((originLat * Math.PI) / 180) * 111320;
+  const scaleY = 110540;
+  const px = 0;
+  const py = 0;
+  const ax = (a.lng - originLng) * scaleX;
+  const ay = (a.lat - originLat) * scaleY;
+  const bx = (b.lng - originLng) * scaleX;
+  const by = (b.lat - originLat) * scaleY;
+  const dx = bx - ax;
+  const dy = by - ay;
+  const lengthSq = dx * dx + dy * dy;
+  const t = lengthSq ? clamp(((px - ax) * dx + (py - ay) * dy) / lengthSq, 0, 1) : 0;
+  return {
+    lat: originLat + (ay + dy * t) / scaleY,
+    lng: originLng + (ax + dx * t) / scaleX,
+  };
+}
+
+function closestPointOnLine(lat, lng, line) {
+  let best = null;
+  for (let i = 1; i < line.length; i += 1) {
+    const point = closestPointOnSegment(lat, lng, line[i - 1], line[i]);
+    const distance = distanceMeters(lat, lng, point.lat, point.lng);
+    if (!best || distance < best.distance) best = { ...point, distance };
+  }
+  return best;
+}
+
+function lineFromGeometry(geometry) {
+  if (!Array.isArray(geometry) || geometry.length < 2) return [];
+  return geometry.map((node) => ({ lat: Number(node.lat), lng: Number(node.lon ?? node.lng) }))
+    .filter((node) => Number.isFinite(node.lat) && Number.isFinite(node.lng));
+}
+
+function ringFromGeometry(geometry) {
+  const ring = lineFromGeometry(geometry);
+  return ring.length >= 3 ? ring : [];
+}
+
+function entranceNearPlace(entrance, building, lat, lng) {
+  const entranceLat = Number(entrance.lat);
+  const entranceLng = Number(entrance.lon ?? entrance.lng);
+  if (!Number.isFinite(entranceLat) || !Number.isFinite(entranceLng)) return false;
+  if (building) {
+    if (pointInRing(entranceLat, entranceLng, building.ring)) return true;
+    const hit = closestPointOnLine(entranceLat, entranceLng, building.ring);
+    return Boolean(hit && hit.distance <= 8);
+  }
+  return distanceMeters(lat, lng, entranceLat, entranceLng) <= 20;
+}
+
+function ringsFromGeojson(geojson) {
+  if (!geojson) return [];
+  if (geojson.type === "Polygon") {
+    return [(geojson.coordinates?.[0] || []).map(([lng, lat]) => ({ lat, lng }))];
+  }
+  if (geojson.type === "MultiPolygon") {
+    return (geojson.coordinates || []).map((polygon) => (polygon?.[0] || []).map(([lng, lat]) => ({ lat, lng })));
+  }
+  return [];
+}
+
+function nudgeToward(from, toward, meters) {
+  const distance = distanceMeters(from.lat, from.lng, toward.lat, toward.lng);
+  if (!distance) return { lat: from.lat, lng: from.lng };
+  const t = Math.min(1, meters / distance);
+  return {
+    lat: from.lat + (toward.lat - from.lat) * t,
+    lng: from.lng + (toward.lng - from.lng) * t,
+  };
+}
+
+function streetFacingPoint(rings, streetPoint) {
+  let best = null;
+  for (const ring of rings) {
+    const hit = closestPointOnLine(streetPoint.lat, streetPoint.lng, ring);
+    if (hit && (!best || hit.distance < best.distance)) best = hit;
+  }
+  if (!best) return null;
+  return nudgeToward(best, streetPoint, 2.5);
+}
+
+let reverseQueue = Promise.resolve();
+let lastReverseAt = 0;
+
+function enqueueReverse(task) {
+  const next = reverseQueue.then(task, task);
+  reverseQueue = next.catch(() => {});
+  return next;
+}
+
+async function nominatimReverseNow(lat, lng) {
+  const wait = Math.max(0, 1100 - (Date.now() - lastReverseAt));
+  if (wait) await new Promise((resolve) => setTimeout(resolve, wait));
+  lastReverseAt = Date.now();
+  return fetchNominatimReverse(lat, lng);
+}
+
+async function fetchNominatimReverse(lat, lng) {
+  const lang = currentLang === "ar" ? "ar" : "en";
+  const params = new URLSearchParams({
+    lat: String(lat),
+    lon: String(lng),
+    format: "jsonv2",
+    addressdetails: "1",
+    extratags: "1",
+    entrances: "1",
+    zoom: "18",
+    polygon_geojson: "1",
+    "accept-language": lang,
+  });
+  const response = await fetch(`https://nominatim.openstreetmap.org/reverse?${params}`, {
+    headers: { Accept: "application/json" },
+  });
+  if (!response.ok) throw new Error("reverse failed");
+  return response.json();
+}
+
+async function fetchNearbyOsm(lat, lng) {
+  const query = `[out:json][timeout:10];
+(
+  way(around:35,${lat},${lng})[building];
+  way(around:90,${lat},${lng})[highway][name];
+  node(around:35,${lat},${lng})[entrance];
+);
+out geom tags;`;
+  const endpoints = [
+    "https://overpass-api.de/api/interpreter",
+    "https://overpass.kumi.systems/api/interpreter",
+  ];
+  let data = null;
+  let lastError = null;
+  for (const endpoint of endpoints) {
+    try {
+      const response = await fetch(endpoint, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8" },
+        body: `data=${encodeURIComponent(query)}`,
+      });
+      if (!response.ok) throw new Error("nearby osm failed");
+      data = await response.json();
+      break;
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  if (!data) throw lastError || new Error("nearby osm failed");
+  const buildings = [];
+  const streets = [];
+  const entrances = [];
+  for (const element of data.elements || []) {
+    if (element.type === "node" && element.tags?.entrance) {
+      entrances.push({
+        type: element.tags.entrance,
+        lat: element.lat,
+        lon: element.lon,
+        extratags: element.tags,
+      });
+      continue;
+    }
+    if (element.type !== "way") continue;
+    if (element.tags?.building) {
+      const ring = ringFromGeometry(element.geometry);
+      if (ring.length >= 3) buildings.push({ tags: element.tags || {}, ring });
+    }
+    if (element.tags?.highway && element.tags?.name) {
+      const line = lineFromGeometry(element.geometry);
+      if (line.length >= 2) streets.push({ tags: element.tags, line, name: element.tags.name });
+    }
+  }
+  return { buildings, streets, entrances };
+}
+
+function buildingHasAddress(building) {
+  return Boolean(building?.tags?.["addr:street"] || building?.tags?.["addr:housenumber"]);
+}
+
+function chooseBuilding(lat, lng, buildings) {
+  const containing = buildings.filter((building) => pointInRing(lat, lng, building.ring));
+  const addressedContaining = containing
+    .filter(buildingHasAddress)
+    .sort((a, b) => a.ring.length - b.ring.length);
+  if (addressedContaining[0]) return addressedContaining[0];
+
+  let nearestAddressed = null;
+  let nearestAny = null;
+  for (const building of buildings) {
+    const inside = pointInRing(lat, lng, building.ring);
+    const hit = closestPointOnLine(lat, lng, building.ring);
+    const distance = inside ? 0 : (hit ? hit.distance : Infinity);
+    if (distance > 28) continue;
+    if (!nearestAny || distance < nearestAny.distance) nearestAny = { building, distance };
+    if (buildingHasAddress(building) && (!nearestAddressed || distance < nearestAddressed.distance)) {
+      nearestAddressed = { building, distance };
+    }
+  }
+  if (nearestAddressed && (!nearestAny || nearestAddressed.distance <= nearestAny.distance + 12)) {
+    return nearestAddressed.building;
+  }
+  if (containing[0]) return containing.sort((a, b) => a.ring.length - b.ring.length)[0];
+  return nearestAny?.building || null;
+}
+
+function chooseFrontStreet(lat, lng, streets, preferredName) {
+  const ranked = streets
+    .map((street) => {
+      const hit = closestPointOnLine(lat, lng, street.line);
+      return hit ? { ...street, hit, rank: streetRank(street.tags) } : null;
+    })
+    .filter((street) => street && street.rank >= 0);
+  if (!ranked.length) return null;
+  const named = preferredName
+    ? ranked.filter((street) => streetsMatch(street.name, preferredName) && street.rank >= 1)
+    : [];
+  const pool = named.length ? named : ranked.filter((street) => street.rank >= 1);
+  const choices = pool.length ? pool : ranked.filter((street) => street.rank >= 0);
+  choices.sort((a, b) => b.rank - a.rank || a.hit.distance - b.hit.distance);
+  return choices[0] || null;
+}
+
+function buildingStreetAddress(building, fallback) {
+  const tags = building?.tags || {};
+  const houseNumber = tags["addr:housenumber"] || fallback?.address?.house_number || "";
+  const road = tags["addr:street"] || "";
+  if (!houseNumber && !road) return "";
+  const city = fallback?.address?.city || fallback?.address?.town || fallback?.address?.village
+    || fallback?.address?.municipality || fallback?.address?.suburb || tags["addr:city"] || "";
+  return formatStreetAddress({
+    address: {
+      house_number: houseNumber,
+      road: road || fallback?.address?.road || "",
+      city,
+    },
+  });
+}
+
+function reverseGeocode(lat, lng) {
+  return enqueueReverse(async () => {
+    const original = await nominatimReverseNow(lat, lng);
+    let nearby = { buildings: [], streets: [], entrances: [] };
+    try {
+      nearby = await fetchNearbyOsm(lat, lng);
+    } catch {
+      nearby = { buildings: [], streets: [], entrances: [] };
+    }
+
+    const building = chooseBuilding(lat, lng, nearby.buildings);
+    const preferredStreet = building?.tags?.["addr:street"] || original?.address?.road || "";
+    const frontStreet = chooseFrontStreet(lat, lng, nearby.streets, preferredStreet);
+    const frontEntrance = pickFrontEntrance([
+      ...(original.entrances || []),
+      ...nearby.entrances,
+    ].filter((entrance) => entranceNearPlace(entrance, building, lat, lng)));
+
+    let probe = null;
+    if (frontEntrance) {
+      probe = { lat: frontEntrance.lat, lng: frontEntrance.lng };
+    } else if (frontStreet) {
+      const rings = [
+        ...(building ? [building.ring] : []),
+        ...ringsFromGeojson(original.geojson),
+      ];
+      probe = streetFacingPoint(rings, frontStreet.hit) || nudgeToward({ lat, lng }, frontStreet.hit, 12);
+    }
+
+    let chosen = original;
+    if (probe && distanceMeters(lat, lng, probe.lat, probe.lng) > 3) {
+      try {
+        chosen = await nominatimReverseNow(probe.lat, probe.lng);
+      } catch {
+        chosen = original;
+      }
+    }
+
+    const frontName = building?.tags?.["addr:street"] || frontStreet?.name || preferredStreet;
+    const originalScore = (original?.address?.house_number ? 5 : 0)
+      + (frontName && streetsMatch(original?.address?.road, frontName) ? 8 : 0)
+      + (resultLooksRear(original) ? -10 : 0);
+    const chosenScore = (chosen?.address?.house_number ? 5 : 0)
+      + (frontName && streetsMatch(chosen?.address?.road, frontName) ? 8 : 0)
+      + (resultLooksRear(chosen) ? -10 : 0);
+    const best = chosenScore >= originalScore && chosen !== original ? chosen : (chosenScore > originalScore ? chosen : original);
+    let formatted = formatStreetAddress(best);
+
+    const bestRoad = best?.address?.road || "";
+    if (building && frontName && !streetsMatch(bestRoad, frontName)) {
+      const fromBuilding = buildingStreetAddress(building, best);
+      if (fromBuilding) formatted = fromBuilding;
+    } else if (resultLooksRear(best) && building) {
+      const fromBuilding = buildingStreetAddress(building, best);
+      if (fromBuilding) formatted = fromBuilding;
+    }
+
+    if (!formatted) throw new Error("no address");
+    return formatted;
+  });
+}
+
+function placeRadius(place) {
+  return place.radius || state.settings.defaultRadius;
+}
+
+function effectivePosition() {
+  if (state.preview) {
+    return { lat: state.preview.lat, lng: state.preview.lng, accuracy: 5, preview: true };
+  }
+  return state.gps;
+}
+
+function clamp(n, min, max) {
+  return Math.min(max, Math.max(min, n));
+}
+
+function load() {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw) return;
+    const data = JSON.parse(raw);
+    if (Array.isArray(data.places)) {
+      state.places = data.places.map(normalizePlace).filter(Boolean);
+    }
+    const radius = Number(data.settings && data.settings.defaultRadius);
+    if (Number.isFinite(radius)) state.settings.defaultRadius = clamp(radius, 15, 200);
+    if (typeof data.settings?.voice === "boolean") state.settings.voice = data.settings.voice;
+    if (data.settings?.mode === "foot" || data.settings?.mode === "driving") state.settings.mode = data.settings.mode;
+    if (Array.isArray(data.settings?.avoidStreets)) {
+      state.settings.avoidStreets = data.settings.avoidStreets
+        .map((street) => ({
+          name: String(street?.name || "").trim(),
+          lat: Number(street?.lat),
+          lng: Number(street?.lng),
+        }))
+        .filter((street) => street.name && Number.isFinite(street.lat) && Number.isFinite(street.lng));
+    }
+    if (Array.isArray(data.settings?.closures)) {
+      state.settings.closures = data.settings.closures
+        .map((closure) => normalizeClosure(closure))
+        .filter(Boolean);
+    }
+  } catch {
+    showFormMessage(t("form.loadFailed"), "warn");
+  }
+}
+
+function persist() {
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({
+      places: state.places,
+      settings: state.settings,
+    }));
+    return true;
+  } catch {
+    showFormMessage(t("form.saveFailed"), "");
+    return false;
+  }
+}
+
+function normalizePlace(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const lat = Number(raw.lat);
+  const lng = Number(raw.lng);
+  const name = String(raw.name || "").trim().slice(0, 80);
+  const pin = String(raw.pin || "").trim().slice(0, 32);
+  if (!name || !pin || !Number.isFinite(lat) || !Number.isFinite(lng)) return null;
+  if (Math.abs(lat) > 90 || Math.abs(lng) > 180) return null;
+  let radius = null;
+  if (raw.radius != null && raw.radius !== "") {
+    const parsed = Number(raw.radius);
+    if (!Number.isFinite(parsed)) return null;
+    radius = clamp(parsed, 10, 500);
+  }
+  const id = typeof raw.id === "string" && raw.id ? raw.id : crypto.randomUUID();
+  return {
+    id,
+    name,
+    pin,
+    notes: String(raw.notes || "").trim().slice(0, 200),
+    lat,
+    lng,
+    radius,
+    createdAt: raw.createdAt || new Date().toISOString(),
+    updatedAt: raw.updatedAt || raw.createdAt || new Date().toISOString(),
+  };
+}
+
+function showFormMessage(text, kind) {
+  els.formMessage.hidden = !text;
+  els.formMessage.textContent = text || "";
+  els.formMessage.className = `form-message${kind ? ` ${kind}` : ""}`;
+}
+
+function pinIcon(kind) {
+  return L.divIcon({
+    className: "marker-wrap",
+    html: `<span class="marker marker-${kind}"></span>`,
+    iconSize: [28, 28],
+    iconAnchor: [14, 26],
+  });
+}
+
+function syncArmUi() {
+  els.armMap.setAttribute("aria-pressed", state.armed ? "true" : "false");
+  els.armMap.textContent = state.armed ? t("form.clickMap") : t("form.placeOnMap");
+  els.armHint.hidden = !state.armed;
+  document.getElementById("map").classList.toggle("map-crosshair", state.armed || state.closing);
+}
+
+function setDraft(lat, lng, { pan = true } = {}) {
+  const latStr = Number(lat).toFixed(6);
+  const lngStr = Number(lng).toFixed(6);
+  if (els.lat.value !== latStr) els.lat.value = latStr;
+  if (els.lng.value !== lngStr) els.lng.value = lngStr;
+  if (!draftMarker) {
+    draftMarker = L.marker([lat, lng], {
+      draggable: true,
+      icon: pinIcon("draft"),
+      zIndexOffset: 1000,
+    }).addTo(map);
+    draftMarker.on("dragend", () => {
+      const ll = draftMarker.getLatLng();
+      const nextLat = ll.lat.toFixed(6);
+      const nextLng = ll.lng.toFixed(6);
+      if (els.lat.value !== nextLat) els.lat.value = nextLat;
+      if (els.lng.value !== nextLng) els.lng.value = nextLng;
+    });
+  } else {
+    draftMarker.setLatLng([lat, lng]);
+  }
+  if (pan) map.setView([lat, lng], Math.max(map.getZoom(), 17));
+}
+
+function clearDraft() {
+  if (draftMarker) {
+    draftMarker.remove();
+    draftMarker = null;
+  }
+}
+
+function resetForm() {
+  state.editingId = null;
+  state.armed = false;
+  els.form.reset();
+  els.formTitle.textContent = t("form.saveTitle");
+  els.saveBtn.textContent = t("form.save");
+  els.cancelEdit.hidden = true;
+  els.pin.type = "password";
+  els.togglePin.textContent = t("form.show");
+  clearDraft();
+  syncArmUi();
+  showFormMessage("");
+}
+
+function fillForm(place) {
+  state.editingId = place.id;
+  els.formTitle.textContent = t("form.editTitle");
+  els.saveBtn.textContent = t("form.update");
+  els.cancelEdit.hidden = false;
+  els.name.value = place.name;
+  els.pin.value = place.pin;
+  els.notes.value = place.notes || "";
+  els.radius.value = place.radius || "";
+  setDraft(place.lat, place.lng);
+  showFormMessage("");
+  els.form.scrollIntoView({ block: "nearest" });
+}
+
+function readForm() {
+  const name = els.name.value.trim();
+  const pin = els.pin.value.trim();
+  const notes = els.notes.value.trim();
+  const lat = Number(els.lat.value);
+  const lng = Number(els.lng.value);
+  if (!name) return { error: t("form.needName") };
+  if (!pin) return { error: t("form.needPin") };
+  if (!els.lat.value.trim() || !els.lng.value.trim() || !Number.isFinite(lat) || !Number.isFinite(lng)) {
+    return { error: t("form.needLocation") };
+  }
+  if (Math.abs(lat) > 90 || Math.abs(lng) > 180) {
+    return { error: t("form.badCoords") };
+  }
+  let radius = null;
+  if (els.radius.value.trim()) {
+    radius = Number(els.radius.value);
+    if (!Number.isFinite(radius) || radius < 10 || radius > 500) {
+      return { error: t("form.badRadius") };
+    }
+  }
+  return { value: { name, pin, notes, lat, lng, radius } };
+}
+
+function upsertPlace(value) {
+  const now = new Date().toISOString();
+  if (state.editingId) {
+    const existing = state.places.find((place) => place.id === state.editingId);
+    if (!existing) {
+      state.editingId = null;
+    } else {
+      const snapshot = { ...existing };
+      Object.assign(existing, value, { updatedAt: now });
+      if (!persist()) {
+        Object.assign(existing, snapshot);
+        return null;
+      }
+      return existing;
+    }
+  }
+  const place = {
+    id: crypto.randomUUID(),
+    ...value,
+    createdAt: now,
+    updatedAt: now,
+  };
+  state.places.push(place);
+  if (!persist()) {
+    state.places.pop();
+    return null;
+  }
+  return place;
+}
+
+function syncMarkers() {
+  const seen = new Set();
+  const pos = effectivePosition();
+  const active = activeMatches(pos);
+  const activeIds = new Set(active.map((match) => match.place.id));
+
+  for (const place of state.places) {
+    seen.add(place.id);
+    const near = activeIds.has(place.id);
+    let marker = markers.get(place.id);
+    if (!marker) {
+      marker = L.marker([place.lat, place.lng], {
+        icon: pinIcon(near ? "near" : "saved"),
+        keyboard: true,
+        title: place.name,
+      }).addTo(map);
+      marker.on("click", () => focusPlace(place.id, { pan: true }));
+      markers.set(place.id, marker);
+    } else {
+      marker.setLatLng([place.lat, place.lng]);
+      marker.setIcon(pinIcon(near ? "near" : "saved"));
+    }
+
+    let circle = circles.get(place.id);
+    const radius = placeRadius(place);
+    if (!circle) {
+      circle = L.circle([place.lat, place.lng], {
+        radius,
+        interactive: false,
+        color: near ? "#8fce8a" : "#e4a15a",
+        weight: 1,
+        dashArray: near ? null : "4 7",
+        fillColor: near ? "#8fce8a" : "#e4a15a",
+        fillOpacity: near ? 0.14 : 0.05,
+      }).addTo(map);
+      circles.set(place.id, circle);
+    } else {
+      circle.setLatLng([place.lat, place.lng]);
+      circle.setRadius(radius);
+      circle.setStyle({
+        color: near ? "#8fce8a" : "#e4a15a",
+        dashArray: near ? null : "4 7",
+        fillColor: near ? "#8fce8a" : "#e4a15a",
+        fillOpacity: near ? 0.14 : 0.05,
+      });
+    }
+  }
+
+  for (const [id, marker] of markers) {
+    if (seen.has(id)) continue;
+    marker.remove();
+    markers.delete(id);
+    const circle = circles.get(id);
+    if (circle) circle.remove();
+    circles.delete(id);
+  }
+}
+
+function renderList() {
+  const pos = effectivePosition();
+  const active = new Set(activeMatches(pos).map((match) => match.place.id));
+  els.emptyState.hidden = state.places.length > 0;
+  els.placeCount.textContent = state.places.length ? `(${state.places.length})` : "";
+  els.placeList.replaceChildren();
+
+  const ordered = state.places.map((place) => ({
+    place,
+    distance: pos ? distanceMeters(pos.lat, pos.lng, place.lat, place.lng) : null,
+  })).sort((a, b) => {
+    if (a.distance == null && b.distance == null) return a.place.name.localeCompare(b.place.name);
+    if (a.distance == null) return 1;
+    if (b.distance == null) return -1;
+    return a.distance - b.distance;
+  });
+
+  for (const { place, distance } of ordered) {
+    const item = document.createElement("li");
+    item.className = `place${active.has(place.id) ? " is-near" : ""}`;
+    item.dataset.id = place.id;
+    item.style.order = distance == null ? "999999" : String(Math.round(distance));
+
+    const main = document.createElement("button");
+    main.type = "button";
+    main.className = "place-main";
+    main.dataset.action = "focus";
+    const name = document.createElement("span");
+    name.className = "place-name";
+    name.textContent = place.name;
+    const distanceEl = document.createElement("span");
+    distanceEl.className = "distance";
+    distanceEl.textContent = distance == null ? t("gps.off") : formatDistance(distance);
+    main.append(name, distanceEl);
+
+    const meta = document.createElement("p");
+    meta.className = "place-meta";
+    const bits = [t("place.radius", { n: placeRadius(place) })];
+    if (place.notes) bits.push(place.notes);
+    meta.textContent = bits.join(" · ");
+
+    const pinLine = document.createElement("p");
+    pinLine.className = "place-pin";
+    const shown = state.revealed.has(place.id);
+    pinLine.textContent = shown ? place.pin : "•".repeat(Math.max(4, Math.min(place.pin.length, 8)));
+
+    const actions = document.createElement("div");
+    actions.className = "place-actions";
+    actions.append(
+      actionButton(shown ? t("place.hidePin") : t("place.showPin"), "reveal"),
+      actionButton(t("place.navigate"), "navigate"),
+      actionButton(t("place.edit"), "edit"),
+      actionButton(state.preview && state.preview.id === place.id ? t("place.stopPreview") : t("place.preview"), "preview"),
+      actionButton(t("place.delete"), "delete", "danger"),
+    );
+
+    item.append(main, meta, pinLine, actions);
+    els.placeList.append(item);
+  }
+}
+
+function actionButton(label, action, extraClass) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = `text-btn${extraClass ? ` ${extraClass}` : ""}`;
+  button.dataset.action = action;
+  button.textContent = label;
+  return button;
+}
+
+function patchListDistances() {
+  const pos = effectivePosition();
+  const active = new Set(activeMatches(pos).map((match) => match.place.id));
+  for (const item of els.placeList.querySelectorAll(".place")) {
+    const place = state.places.find((entry) => entry.id === item.dataset.id);
+    if (!place) continue;
+    const distance = pos ? distanceMeters(pos.lat, pos.lng, place.lat, place.lng) : null;
+    const distanceEl = item.querySelector(".distance");
+    if (distanceEl) distanceEl.textContent = distance == null ? t("gps.off") : formatDistance(distance);
+    item.classList.toggle("is-near", active.has(place.id));
+    item.style.order = distance == null ? "999999" : String(Math.round(distance));
+  }
+}
+
+function focusPlace(id, { pan = true } = {}) {
+  const place = state.places.find((entry) => entry.id === id);
+  if (!place) return;
+  if (pan) map.setView([place.lat, place.lng], Math.max(map.getZoom(), 17));
+}
+
+function activeMatches(pos) {
+  if (!pos) return [];
+  const now = Date.now();
+  const matches = [];
+  for (const place of state.places) {
+    const radius = placeRadius(place);
+    const distance = distanceMeters(pos.lat, pos.lng, place.lat, place.lng);
+    const snoozeUntil = state.snoozed.get(place.id) || 0;
+    if (now < snoozeUntil) continue;
+    const accurateEnough = pos.preview || pos.accuracy <= Math.max(radius * 1.5, 65);
+    const wasLatched = state.latched.has(place.id);
+    const stayAccurate = pos.preview || pos.accuracy <= Math.max(radius * 3, 120);
+    const enter = accurateEnough && distance <= radius;
+    const stay = wasLatched && stayAccurate && distance <= radius * 1.4;
+    if (enter || stay) matches.push({ place, distance, radius });
+  }
+  matches.sort((a, b) => a.distance - b.distance);
+  return matches;
+}
+
+function blockedByAccuracy(pos) {
+  if (!pos || pos.preview) return [];
+  const blocked = [];
+  for (const place of state.places) {
+    const radius = placeRadius(place);
+    const distance = distanceMeters(pos.lat, pos.lng, place.lat, place.lng);
+    const accurateEnough = pos.accuracy <= Math.max(radius * 1.5, 65);
+    if (distance <= radius && !accurateEnough) blocked.push({ place, distance });
+  }
+  blocked.sort((a, b) => a.distance - b.distance);
+  return blocked;
+}
+
+let arrivalSignature = "";
+
+function arrivalDetail(match) {
+  const pos = effectivePosition();
+  return t("arrival.detail", { distance: formatDistance(match.distance), n: pos ? Math.round(pos.accuracy) : 0 });
+}
+
+function renderArrival(matches) {
+  const key = matches.map((match) => match.place.id).join(",");
+  if (key !== state.announcedKey) {
+    if (matches.length) {
+      const lead = matches[0];
+      els.announcer.textContent = t("announce.arrived", { name: lead.place.name, pin: lead.place.pin });
+      if (navigator.vibrate) navigator.vibrate([180, 80, 180]);
+    } else if (state.announcedKey) {
+      els.announcer.textContent = t("announce.left");
+    }
+    state.announcedKey = key;
+  }
+
+  state.latched = new Set(matches.map((match) => match.place.id));
+  if (!matches.length) {
+    arrivalSignature = "";
+    els.arrival.hidden = true;
+    els.arrival.replaceChildren();
+    return;
+  }
+
+  const signature = matches.map((match) => [
+    match.place.id, match.place.name, match.place.pin, match.place.notes,
+  ].join("\0")).join("|");
+  if (signature === arrivalSignature) {
+    const detail = els.arrival.querySelector(".arrival-detail");
+    if (detail) detail.textContent = arrivalDetail(matches[0]);
+    for (const match of matches.slice(1)) {
+      const distance = els.arrival.querySelector(`[data-distance-for="${CSS.escape(match.place.id)}"]`);
+      if (distance) distance.textContent = formatDistance(match.distance);
+    }
+    return;
+  }
+  arrivalSignature = signature;
+
+  els.arrival.hidden = false;
+  els.arrival.replaceChildren();
+  const lead = matches[0];
+  const heading = document.createElement("h3");
+  heading.textContent = matches.length > 1 ? t("arrival.several") : t("arrival.here");
+  const name = document.createElement("p");
+  name.className = "arrival-name";
+  name.textContent = lead.place.name;
+  const pin = document.createElement("p");
+  pin.className = `arrival-pin${lead.place.pin.length > 8 ? " long" : ""}`;
+  pin.textContent = lead.place.pin;
+  const detail = document.createElement("p");
+  detail.className = "arrival-detail";
+  detail.textContent = arrivalDetail(lead);
+
+  els.arrival.append(heading, name, pin, detail);
+  if (lead.place.notes) {
+    const notes = document.createElement("p");
+    notes.className = "arrival-notes";
+    notes.textContent = lead.place.notes;
+    els.arrival.append(notes);
+  }
+
+  const actions = document.createElement("div");
+  actions.className = "arrival-actions";
+  const copy = document.createElement("button");
+  copy.type = "button";
+  copy.className = "btn primary";
+  copy.textContent = t("arrival.copy");
+  copy.addEventListener("click", () => copyPin(lead.place.pin, copy));
+  const hide = document.createElement("button");
+  hide.type = "button";
+  hide.className = "btn secondary";
+  hide.textContent = t("arrival.hide");
+  hide.addEventListener("click", () => {
+    const until = Date.now() + SNOOZE_MS;
+    for (const match of matches) state.snoozed.set(match.place.id, until);
+    state.latched.clear();
+    refreshPositionUi();
+  });
+  actions.append(copy, hide);
+  els.arrival.append(actions);
+
+  if (matches.length > 1) {
+    const more = document.createElement("div");
+    more.className = "more-matches";
+    for (const match of matches.slice(1)) {
+      const row = document.createElement("div");
+      row.className = "more-match";
+      const label = document.createElement("span");
+      label.textContent = `${match.place.name} · `;
+      const distance = document.createElement("span");
+      distance.dataset.distanceFor = match.place.id;
+      distance.textContent = formatDistance(match.distance);
+      label.append(distance);
+      const code = document.createElement("strong");
+      code.textContent = match.place.pin;
+      row.append(label, code);
+      more.append(row);
+    }
+    els.arrival.append(more);
+  }
+}
+
+async function copyPin(pin, button) {
+  try {
+    await navigator.clipboard.writeText(pin);
+    const previous = button.textContent;
+    button.textContent = t("arrival.copied");
+    setTimeout(() => { button.textContent = previous; }, 1200);
+  } catch {
+    const previous = button.textContent;
+    button.textContent = t("arrival.copyFailed");
+    setTimeout(() => { button.textContent = previous; }, 1400);
+  }
+}
+
+function renderStatus() {
+  const pos = effectivePosition();
+  if (state.preview) {
+    const place = state.places.find((entry) => entry.id === state.preview.id);
+    els.gpsStatus.textContent = place
+      ? t("status.previewPlace", { name: place.name })
+      : t("status.previewSpot");
+  } else if (!state.gps) {
+    els.gpsStatus.textContent = gpsMessage() || t("gps.requesting");
+  } else {
+    const accuracy = Math.round(state.gps.accuracy);
+    const quality = accuracy <= 30 ? t("gps.good") : accuracy <= 80 ? t("gps.usable") : t("gps.weak");
+    els.gpsStatus.innerHTML = "";
+    const strong = document.createElement("strong");
+    strong.textContent = quality;
+    els.gpsStatus.append(strong, document.createTextNode(` · ${t("gps.accurate", { n: accuracy })}`));
+  }
+
+  if (!pos || !state.places.length) {
+    els.nearestStatus.textContent = state.places.length ? "" : t("status.saveToDetect");
+    return;
+  }
+
+  let nearest = null;
+  for (const place of state.places) {
+    const distance = distanceMeters(pos.lat, pos.lng, place.lat, place.lng);
+    if (!nearest || distance < nearest.distance) nearest = { place, distance };
+  }
+  const blocked = blockedByAccuracy(pos);
+  if (blocked.length) {
+    const lead = blocked[0];
+    els.nearestStatus.textContent = t("status.nearWeak", { name: lead.place.name, distance: formatDistance(lead.distance), n: Math.round(pos.accuracy) });
+    return;
+  }
+  els.nearestStatus.textContent = t("status.nearest", { name: nearest.place.name, distance: formatDistance(nearest.distance) });
+}
+
+function refreshPositionUi() {
+  renderStatus();
+  renderArrival(activeMatches(effectivePosition()));
+  syncMarkers();
+  patchListDistances();
+  els.previewBanner.hidden = !state.preview;
+  updateNavigation();
+}
+
+let gpsErrorKey = "";
+
+function startGps() {
+  if (!("geolocation" in navigator)) {
+    gpsErrorKey = "gps.unsupported";
+    renderStatus();
+    return;
+  }
+  if (!window.isSecureContext) {
+    gpsErrorKey = "gps.insecure";
+    renderStatus();
+    return;
+  }
+  navigator.geolocation.watchPosition(
+    (position) => {
+      gpsErrorKey = "";
+      state.gps = {
+        lat: position.coords.latitude,
+        lng: position.coords.longitude,
+        accuracy: position.coords.accuracy,
+        heading: position.coords.heading,
+        speed: position.coords.speed,
+      };
+      const ll = [state.gps.lat, state.gps.lng];
+      if (!userMarker) {
+        userMarker = L.circleMarker(ll, {
+          radius: 8,
+          color: "#f4efe6",
+          weight: 3,
+          fillColor: "#6cb6ff",
+          fillOpacity: 1,
+        }).addTo(map);
+        accuracyCircle = L.circle(ll, {
+          radius: state.gps.accuracy,
+          interactive: false,
+          color: "#6cb6ff",
+          weight: 1,
+          fillOpacity: 0.08,
+        }).addTo(map);
+      } else {
+        userMarker.setLatLng(ll);
+        accuracyCircle.setLatLng(ll);
+        accuracyCircle.setRadius(state.gps.accuracy);
+      }
+      if (!didCenterOnGps && !state.preview && !state.nav.active) {
+        didCenterOnGps = true;
+        map.setView(ll, 16);
+      }
+      if ((!state.routeStart || state.routeStart.source === "gps") && !state.nav.active) {
+        const keptName = state.routeStart?.source === "gps" && state.routeStart.name && state.routeStart.name !== t("start.yourLocation")
+          ? state.routeStart.name
+          : "";
+        state.routeStart = {
+          lat: state.gps.lat,
+          lng: state.gps.lng,
+          name: keptName || t("start.yourLocation"),
+          source: "gps",
+        };
+        if (!els.startSearch.value || els.startSearch.value === t("start.yourLocation") || els.startSearch.value === keptName) {
+          els.startSearch.value = state.routeStart.name;
+        }
+        if (!keptName) fillGpsAddress("start");
+      }
+      if (state.destination && !state.nav.route && !state.nav.rerouting) {
+        fetchRoute({ previewOnly: !state.nav.active });
+      }
+      if (state.nav.active && state.nav.follow) {
+        map.setView(ll, Math.max(map.getZoom(), state.settings.mode === "foot" ? 17 : 16), { animate: true });
+      }
+      refreshPositionUi();
+    },
+    (error) => {
+      if (error.code === error.PERMISSION_DENIED) {
+        gpsErrorKey = "gps.denied";
+      } else if (error.code === error.TIMEOUT) {
+        gpsErrorKey = "gps.timeout";
+      } else {
+        gpsErrorKey = "gps.unavailable";
+      }
+      renderStatus();
+    },
+    { enableHighAccuracy: true, maximumAge: 2000, timeout: 12000 },
+  );
+}
+
+function exportPlaces() {
+  const blob = new Blob([JSON.stringify({ places: state.places, settings: state.settings }, null, 2)], {
+    type: "application/json",
+  });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = "house-pins-backup.json";
+  link.click();
+  URL.revokeObjectURL(url);
+}
+
+function importPlaces(file) {
+  const reader = new FileReader();
+  reader.onload = () => {
+    try {
+      const data = JSON.parse(String(reader.result));
+      const incoming = Array.isArray(data) ? data : data.places;
+      if (!Array.isArray(incoming)) throw new Error("missing places");
+      let added = 0;
+      let updated = 0;
+      for (const raw of incoming) {
+        const place = normalizePlace(raw);
+        if (!place) continue;
+        const index = state.places.findIndex((entry) => entry.id === place.id);
+        if (index >= 0) {
+          state.places[index] = place;
+          updated += 1;
+        } else {
+          state.places.push(place);
+          added += 1;
+        }
+      }
+      persist();
+      resetForm();
+      renderList();
+      refreshPositionUi();
+      showFormMessage(t("import.done", { added, updated }), "good");
+    } catch {
+      showFormMessage(t("import.bad"), "");
+    }
+  };
+  reader.readAsText(file);
+}
+
+function formatDuration(seconds) {
+  if (!Number.isFinite(seconds)) return "";
+  const minutes = Math.max(1, Math.round(seconds / 60));
+  if (minutes < 60) return `${minutes} ${t("unit.min")}`;
+  const hours = Math.floor(minutes / 60);
+  const rest = minutes % 60;
+  return rest ? `${hours} ${t("unit.hr")} ${rest} ${t("unit.min")}` : `${hours} ${t("unit.hr")}`;
+}
+
+function speak(text) {
+  if (!state.settings.voice || !text || !window.speechSynthesis) return;
+  window.speechSynthesis.cancel();
+  const utterance = new SpeechSynthesisUtterance(text);
+  utterance.lang = currentLang === "ar" ? "ar-SA" : "en-US";
+  utterance.rate = 1;
+  window.speechSynthesis.speak(utterance);
+}
+
+function setSearchStatus(text) {
+  els.searchStatus.textContent = text;
+}
+
+function photonLabel(props) {
+  const street = [props.housenumber, props.street].filter(Boolean).join(" ");
+  const title = street || props.name || t("search.unnamed");
+  const subtitle = [props.name && props.name !== title ? props.name : null, props.city || props.locality || props.district, props.state, props.country]
+    .filter(Boolean)
+    .join(", ");
+  return { title, subtitle };
+}
+
+function renderSearchResults(results) {
+  els.searchResults.replaceChildren();
+  for (const result of results) {
+    const item = document.createElement("li");
+    const button = document.createElement("button");
+    button.type = "button";
+    const title = document.createElement("strong");
+    title.textContent = result.title;
+    const subtitle = document.createElement("span");
+    subtitle.textContent = result.subtitle;
+    button.append(title, subtitle);
+    button.addEventListener("click", () => selectDestination(result));
+    item.append(button);
+    els.searchResults.append(item);
+  }
+}
+
+function localMatches(query) {
+  const q = query.toLowerCase();
+  return state.places
+    .filter((place) => place.name.toLowerCase().includes(q) || (place.notes || "").toLowerCase().includes(q))
+    .slice(0, 4)
+    .map((place) => ({
+      title: place.name,
+      subtitle: t("search.savedHouse"),
+      name: place.name,
+      lat: place.lat,
+      lng: place.lng,
+      source: "saved",
+    }));
+}
+
+async function runSearch(query) {
+  const trimmed = query.trim();
+  if (trimmed.length < 3) {
+    renderSearchResults([]);
+    setSearchStatus(t("search.minChars"));
+    return;
+  }
+  if (searchAbort) searchAbort.abort();
+  searchAbort = new AbortController();
+  setSearchStatus(t("search.searching"));
+  const saved = localMatches(trimmed);
+  try {
+    let url = `https://photon.komoot.io/api/?q=${encodeURIComponent(trimmed)}&limit=6`;
+    if (state.gps) url += `&lat=${state.gps.lat}&lon=${state.gps.lng}`;
+    const response = await fetch(url, { signal: searchAbort.signal });
+    if (!response.ok) throw new Error("search failed");
+    const data = await response.json();
+    const remote = (data.features || []).map((feature) => {
+      const [lng, lat] = feature.geometry.coordinates;
+      const label = photonLabel(feature.properties || {});
+      return {
+        title: label.title,
+        subtitle: label.subtitle || t("search.address"),
+        name: label.title,
+        lat,
+        lng,
+        source: "search",
+      };
+    }).filter((item) => Number.isFinite(item.lat) && Number.isFinite(item.lng));
+    const results = [...saved, ...remote];
+    renderSearchResults(results);
+    setSearchStatus(results.length ? t("search.found", { n: results.length }) : t("search.none"));
+  } catch (error) {
+    if (error.name === "AbortError") return;
+    renderSearchResults(saved);
+    setSearchStatus(saved.length ? t("search.unavailableSaved") : t("search.failed"));
+  }
+}
+
+function escapeHtml(value) {
+  return String(value)
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;");
+}
+
+function endpointIcon(kind, label) {
+  const letter = kind === "start" ? "A" : "B";
+  return L.divIcon({
+    className: "endpoint-wrap",
+    html: `<div class="endpoint endpoint-${kind}"><span class="endpoint-badge">${letter}</span><span class="endpoint-label">${escapeHtml(label)}</span></div>`,
+    iconSize: [180, 32],
+    iconAnchor: [14, 16],
+  });
+}
+
+function routeOrigin() {
+  if (state.nav.rerouteFromGps && state.gps) return state.gps;
+  if (state.routeStart) return state.routeStart;
+  return state.gps;
+}
+
+function setRouteStart(start, { refetch = true } = {}) {
+  state.routeStart = {
+    lat: start.lat,
+    lng: start.lng,
+    name: start.name || t("marker.start"),
+    source: start.source || "search",
+  };
+  els.startSearch.value = startDisplayName(state.routeStart);
+  els.startResults.replaceChildren();
+  showStartMarker();
+  if (refetch && state.destination) fetchRoute({ previewOnly: !state.nav.active });
+  else if (state.destination) renderDestinationCard();
+}
+
+function clearRouteLine() {
+  if (routeLine) {
+    routeLine.remove();
+    routeLine = null;
+  }
+  if (routeCasing) {
+    routeCasing.remove();
+    routeCasing = null;
+  }
+}
+
+function showStartMarker() {
+  const origin = routeOrigin();
+  if (!origin || !state.destination) {
+    if (startMarker) {
+      startMarker.remove();
+      startMarker = null;
+    }
+    return;
+  }
+  const ll = [origin.lat, origin.lng];
+  const icon = endpointIcon("start", t("marker.start"));
+  const title = `${t("marker.start")}: ${origin.name || t("marker.start")}`;
+  if (!startMarker) {
+    startMarker = L.marker(ll, {
+      icon,
+      title,
+      zIndexOffset: 690,
+      keyboard: true,
+    }).addTo(map);
+  } else {
+    startMarker.setLatLng(ll);
+    startMarker.setIcon(icon);
+  }
+}
+
+function showDestinationMarker() {
+  if (!state.destination) return;
+  const ll = [state.destination.lat, state.destination.lng];
+  const icon = endpointIcon("dest", t("marker.dest"));
+  if (!destMarker) {
+    destMarker = L.marker(ll, {
+      icon,
+      title: `${t("marker.dest")}: ${state.destination.name}`,
+      zIndexOffset: 700,
+      keyboard: true,
+    }).addTo(map);
+  } else {
+    destMarker.setLatLng(ll);
+    destMarker.setIcon(icon);
+  }
+}
+
+function renderDestinationCard() {
+  if (!state.destination) {
+    els.destinationCard.hidden = true;
+    return;
+  }
+  els.destinationCard.hidden = false;
+  els.destinationName.textContent = state.destination.name;
+  if (state.nav.route) {
+    const mode = state.settings.mode === "foot" ? t("route.modeWalk") : t("route.modeDrive");
+    els.destinationMeta.textContent = `${formatDistance(state.nav.route.distance)} · ${formatDuration(state.nav.route.duration)} ${mode}`;
+  } else if (state.nav.routeError) {
+    els.destinationMeta.textContent = t("route.failed");
+  } else if (!routeOrigin()) {
+    els.destinationMeta.textContent = t("route.needStart");
+  } else {
+    els.destinationMeta.textContent = t("route.calculating");
+  }
+  els.startNav.textContent = state.nav.active ? t("nav.navigating") : t("nav.start");
+  els.startNav.disabled = state.nav.active;
+}
+
+function selectDestination(dest, { start = false } = {}) {
+  state.destination = {
+    name: dest.name || dest.title,
+    lat: dest.lat,
+    lng: dest.lng,
+    source: dest.source || "search",
+  };
+  state.nav.route = null;
+  state.nav.arrived = false;
+  clearRouteLine();
+  if (!state.routeStart && state.gps) {
+    state.routeStart = {
+      lat: state.gps.lat,
+      lng: state.gps.lng,
+      name: t("start.yourLocation"),
+      source: "gps",
+    };
+    els.startSearch.value = t("start.yourLocation");
+    fillGpsAddress("start");
+  }
+  els.addressSearch.value = state.destination.name;
+  showStartMarker();
+  showDestinationMarker();
+  renderDestinationCard();
+  map.setView([dest.lat, dest.lng], Math.max(map.getZoom(), 15));
+  els.searchResults.replaceChildren();
+  setSearchStatus(t("search.destSet", { name: state.destination.name }));
+  if (start) startNavigation();
+  else if (routeOrigin()) fetchRoute({ previewOnly: true });
+}
+
+function clearDestination() {
+  stopNavigation({ keepDestination: false });
+  state.destination = null;
+  state.nav.route = null;
+  clearRouteLine();
+  if (destMarker) {
+    destMarker.remove();
+    destMarker = null;
+  }
+  if (startMarker) {
+    startMarker.remove();
+    startMarker = null;
+  }
+  if (els.newAddress) els.newAddress.value = "";
+  renderDestinationCard();
+  setSearchStatus(t("search.hint"));
+}
+
+function cumulativeDistances(coords) {
+  const cum = [0];
+  for (let i = 1; i < coords.length; i += 1) {
+    cum.push(cum[i - 1] + distanceMeters(coords[i - 1][0], coords[i - 1][1], coords[i][0], coords[i][1]));
+  }
+  return cum;
+}
+
+function nearestOnRoute(lat, lng, coords, cum) {
+  let best = { distance: Infinity, along: 0 };
+  for (let i = 0; i < coords.length - 1; i += 1) {
+    const a = coords[i];
+    const b = coords[i + 1];
+    const origin = a[0] * Math.PI / 180;
+    const scaleX = Math.cos(origin) * 111320;
+    const px = lng * scaleX;
+    const py = lat * 110540;
+    const ax = a[1] * scaleX;
+    const ay = a[0] * 110540;
+    const bx = b[1] * scaleX;
+    const by = b[0] * 110540;
+    const dx = bx - ax;
+    const dy = by - ay;
+    const len2 = dx * dx + dy * dy;
+    let t = len2 === 0 ? 0 : ((px - ax) * dx + (py - ay) * dy) / len2;
+    t = Math.max(0, Math.min(1, t));
+    const dist = Math.hypot(px - (ax + t * dx), py - (ay + t * dy));
+    if (dist < best.distance) {
+      best = { distance: dist, along: cum[i] + t * (cum[i + 1] - cum[i]) };
+    }
+  }
+  return best;
+}
+
+function decodePolyline(encoded, precision = 6) {
+  let index = 0;
+  let lat = 0;
+  let lng = 0;
+  const coordinates = [];
+  const factor = 10 ** precision;
+  while (index < encoded.length) {
+    let result = 0;
+    let shift = 0;
+    let byte = 0;
+    do {
+      byte = encoded.charCodeAt(index) - 63;
+      index += 1;
+      result |= (byte & 0x1f) << shift;
+      shift += 5;
+    } while (byte >= 0x20);
+    lat += (result & 1) ? ~(result >> 1) : (result >> 1);
+    result = 0;
+    shift = 0;
+    do {
+      byte = encoded.charCodeAt(index) - 63;
+      index += 1;
+      result |= (byte & 0x1f) << shift;
+      shift += 5;
+    } while (byte >= 0x20);
+    lng += (result & 1) ? ~(result >> 1) : (result >> 1);
+    coordinates.push([lat / factor, lng / factor]);
+  }
+  return coordinates;
+}
+
+function buildRoute(trip) {
+  const leg = trip.legs[0];
+  const coords = decodePolyline(leg.shape, 6);
+  const cum = cumulativeDistances(coords);
+  let lastAlong = 0;
+  const steps = leg.maneuvers.map((maneuver) => {
+    const index = Math.max(0, Math.min(coords.length - 1, maneuver.begin_shape_index || 0));
+    const along = Math.max(lastAlong, cum[index] || 0);
+    lastAlong = along;
+    const typeCode = maneuver.type;
+    const type = typeCode >= 1 && typeCode <= 3 ? "depart" : typeCode >= 4 && typeCode <= 6 ? "arrive" : "turn";
+    return {
+      lat: coords[index][0],
+      lng: coords[index][1],
+      along,
+      type,
+      streetNames: Array.isArray(maneuver.street_names) ? maneuver.street_names : [],
+      instructionEn: String(maneuver.instruction || "Continue").replace(/\.$/, ""),
+      instruction: localizeInstruction(String(maneuver.instruction || "Continue").replace(/\.$/, "")),
+    };
+  });
+  return {
+    coords,
+    cum,
+    steps,
+    distance: trip.summary.length * 1000,
+    duration: trip.summary.time,
+  };
+}
+
+function drawRoute(route) {
+  clearRouteLine();
+  routeCasing = L.polyline(route.coords, {
+    color: "#102033",
+    weight: 10,
+    opacity: 0.85,
+    interactive: false,
+  }).addTo(map);
+  routeLine = L.polyline(route.coords, {
+    color: "#7ec8ff",
+    weight: 6,
+    opacity: 1,
+  }).addTo(map);
+  showStartMarker();
+  showDestinationMarker();
+  if (!state.nav.active) {
+    const bounds = routeLine.getBounds();
+    if (state.destination) bounds.extend([state.destination.lat, state.destination.lng]);
+    const origin = routeOrigin();
+    if (origin) bounds.extend([origin.lat, origin.lng]);
+    map.fitBounds(bounds, { padding: window.innerWidth < 800 ? [48, 48] : [72, 72], maxZoom: 16 });
+  }
+}
+
+function avoidStreetKey(name) {
+  return streetKey(name);
+}
+
+function normalizeClosure(raw) {
+  const points = Array.isArray(raw?.points)
+    ? raw.points
+      .map((point) => ({ lat: Number(point.lat), lng: Number(point.lng) }))
+      .filter((point) => Number.isFinite(point.lat) && Number.isFinite(point.lng))
+    : [];
+  if (!points.length) return null;
+  const polygon = Array.isArray(raw?.polygon) && raw.polygon.length >= 4
+    ? raw.polygon
+    : bufferClosure(points);
+  return {
+    id: String(raw.id || `closure-${Date.now()}-${Math.random().toString(16).slice(2)}`),
+    name: String(raw.name || "").trim() || t("avoid.segment"),
+    points,
+    polygon,
+  };
+}
+
+function bufferClosure(points, width = 24) {
+  if (!points.length) return [];
+  if (points.length === 1) {
+    const point = points[0];
+    const dLat = width / 110540;
+    const dLng = width / (111320 * Math.cos((point.lat * Math.PI) / 180));
+    return [
+      [point.lng - dLng, point.lat - dLat],
+      [point.lng + dLng, point.lat - dLat],
+      [point.lng + dLng, point.lat + dLat],
+      [point.lng - dLng, point.lat + dLat],
+      [point.lng - dLng, point.lat - dLat],
+    ];
+  }
+  const left = [];
+  const right = [];
+  for (let i = 0; i < points.length; i += 1) {
+    const prev = points[Math.max(0, i - 1)];
+    const next = points[Math.min(points.length - 1, i + 1)];
+    const scaleX = Math.cos((points[i].lat * Math.PI) / 180) * 111320;
+    const dx = (next.lng - prev.lng) * scaleX;
+    const dy = (next.lat - prev.lat) * 110540;
+    const length = Math.hypot(dx, dy) || 1;
+    const east = (-dy / length) * width;
+    const north = (dx / length) * width;
+    left.push([
+      points[i].lng + east / scaleX,
+      points[i].lat + north / 110540,
+    ]);
+    right.push([
+      points[i].lng - east / scaleX,
+      points[i].lat - north / 110540,
+    ]);
+  }
+  const ring = [...left, ...right.reverse()];
+  ring.push(ring[0]);
+  return ring;
+}
+
+function renderAvoidList() {
+  els.avoidList.replaceChildren();
+  for (const closure of state.settings.closures) {
+    const item = document.createElement("li");
+    item.className = "avoid-item";
+    const name = document.createElement("span");
+    name.textContent = closure.name;
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "text-btn";
+    remove.textContent = t("avoid.remove");
+    remove.addEventListener("click", () => removeClosure(closure.id));
+    item.append(name, remove);
+    els.avoidList.append(item);
+  }
+}
+
+function drawClosures() {
+  if (closureLayer) {
+    closureLayer.remove();
+    closureLayer = null;
+  }
+  closureLayer = L.layerGroup().addTo(map);
+  for (const closure of state.settings.closures) {
+    const latlngs = closure.points.map((point) => [point.lat, point.lng]);
+    if (latlngs.length === 1) {
+      L.circle(latlngs[0], {
+        radius: 24,
+        color: "#e08b7a",
+        weight: 3,
+        fillColor: "#e08b7a",
+        fillOpacity: 0.28,
+        interactive: false,
+      }).addTo(closureLayer);
+    } else {
+      L.polyline(latlngs, {
+        color: "#e08b7a",
+        weight: 8,
+        opacity: 0.9,
+        interactive: false,
+        className: "closure-line",
+      }).addTo(closureLayer);
+    }
+  }
+}
+
+function drawClosureDraft() {
+  if (closureDraftLayer) {
+    closureDraftLayer.remove();
+    closureDraftLayer = null;
+  }
+  if (!closureDraft.length) return;
+  closureDraftLayer = L.polyline(closureDraft.map((point) => [point.lat, point.lng]), {
+    color: "#e4c56a",
+    weight: 6,
+    dashArray: "6 8",
+    interactive: false,
+  }).addTo(map);
+}
+
+function syncClosureUi() {
+  els.avoidCurrent.setAttribute("aria-pressed", state.closing ? "true" : "false");
+  els.avoidDrawActions.hidden = !state.closing;
+  document.getElementById("map").classList.toggle("map-crosshair", state.closing || state.armed);
+  if (els.avoidHint) els.avoidHint.textContent = state.closing ? t("avoid.tap") : t("avoid.hint");
+}
+
+function startClosureMark(label = "") {
+  state.closing = true;
+  state.armed = false;
+  syncArmUi();
+  closureDraft = [];
+  closureLabel = String(label || els.avoidSearch.value || "").trim();
+  drawClosureDraft();
+  syncClosureUi();
+  setSearchStatus(t("avoid.tap"));
+}
+
+function cancelClosureMark() {
+  state.closing = false;
+  closureDraft = [];
+  closureLabel = "";
+  drawClosureDraft();
+  syncClosureUi();
+}
+
+function snapClosurePoint(lat, lng) {
+  const route = state.nav.route || lastAvoidRoute;
+  if (!route?.coords?.length) return { lat, lng };
+  const hit = nearestOnRoute(lat, lng, route.coords, route.cum);
+  if (hit.distance > 35) return { lat, lng };
+  let best = route.coords[0];
+  let bestDist = Infinity;
+  for (const coord of route.coords) {
+    const dist = distanceMeters(lat, lng, coord[0], coord[1]);
+    if (dist < bestDist) {
+      best = coord;
+      bestDist = dist;
+    }
+  }
+  return { lat: best[0], lng: best[1] };
+}
+
+function routeSliceBetween(start, end) {
+  const route = state.nav.route || lastAvoidRoute;
+  if (!route?.coords?.length) return null;
+  const a = nearestOnRoute(start.lat, start.lng, route.coords, route.cum);
+  const b = nearestOnRoute(end.lat, end.lng, route.coords, route.cum);
+  if (a.distance > 40 || b.distance > 40) return null;
+  const from = Math.min(a.along, b.along);
+  const to = Math.max(a.along, b.along);
+  const points = [];
+  for (let i = 0; i < route.coords.length; i += 1) {
+    if (route.cum[i] + 1 < from || route.cum[i] - 1 > to) continue;
+    points.push({ lat: route.coords[i][0], lng: route.coords[i][1] });
+  }
+  return points.length ? points : null;
+}
+
+function addClosurePoint(latlng) {
+  closureDraft.push(snapClosurePoint(latlng.lat, latlng.lng));
+  drawClosureDraft();
+  setSearchStatus(t("avoid.tap"));
+}
+
+function finishClosureMark() {
+  if (!closureDraft.length) {
+    setSearchStatus(t("avoid.needPoints"));
+    return;
+  }
+  let points = closureDraft.slice();
+  if (points.length >= 2) {
+    const sliced = routeSliceBetween(points[0], points[points.length - 1]);
+    if (sliced) points = sliced;
+  }
+  const name = closureLabel
+    ? t("avoid.namedSegment", { name: closureLabel })
+    : t("avoid.segment");
+  const closure = normalizeClosure({
+    id: `closure-${Date.now()}`,
+    name,
+    points,
+    polygon: bufferClosure(points),
+  });
+  state.settings.closures.push(closure);
+  persist();
+  cancelClosureMark();
+  els.avoidSearch.value = "";
+  els.avoidResults.replaceChildren();
+  renderAvoidList();
+  drawClosures();
+  setSearchStatus(t("avoid.closedAdded", { name: closure.name }));
+  recalculateForAvoid();
+}
+
+function removeClosure(id) {
+  const closure = state.settings.closures.find((entry) => entry.id === id);
+  state.settings.closures = state.settings.closures.filter((entry) => entry.id !== id);
+  persist();
+  renderAvoidList();
+  drawClosures();
+  setSearchStatus(t("avoid.removed", { name: closure?.name || t("avoid.segment") }));
+  recalculateForAvoid();
+}
+
+function closurePolygons() {
+  return state.settings.closures.map((closure) => closure.polygon).filter((ring) => ring?.length >= 4);
+}
+
+function pointHitsClosure(lat, lng, closure) {
+  return closure.points.some((point, index) => {
+    if (index === 0) return distanceMeters(lat, lng, point.lat, point.lng) < 22;
+    const prev = closure.points[index - 1];
+    const hit = closestPointOnSegment(lat, lng, prev, point);
+    return distanceMeters(lat, lng, hit.lat, hit.lng) < 22;
+  }) || (closure.points.length === 1 && distanceMeters(lat, lng, closure.points[0].lat, closure.points[0].lng) < 28);
+}
+
+function routeHitsClosure(route) {
+  return state.settings.closures.some((closure) => route.coords.some(([lat, lng]) => pointHitsClosure(lat, lng, closure)));
+}
+
+function routeStretchAhead(meters = 150) {
+  const route = state.nav.route || lastAvoidRoute;
+  const guide = state.gps || routeOrigin();
+  if (!route?.coords?.length || !guide) return null;
+  const proj = nearestOnRoute(guide.lat, guide.lng, route.coords, route.cum);
+  const end = proj.along + meters;
+  const points = [];
+  for (let i = 0; i < route.coords.length; i += 1) {
+    if (route.cum[i] + 1 < proj.along || route.cum[i] - 1 > end) continue;
+    points.push({ lat: route.coords[i][0], lng: route.coords[i][1] });
+  }
+  return points.length ? points : [{ lat: guide.lat, lng: guide.lng }];
+}
+
+function routeAnchor() {
+  return routeOrigin() || state.gps || state.destination || null;
+}
+
+function sampleStreetPoints(line, spacing = 55, limit = 24) {
+  if (!line.length) return [];
+  const points = [{ lat: line[0].lat, lng: line[0].lng }];
+  let since = 0;
+  for (let i = 1; i < line.length; i += 1) {
+    const prev = line[i - 1];
+    const next = line[i];
+    const segment = distanceMeters(prev.lat, prev.lng, next.lat, next.lng);
+    if (!segment) continue;
+    let traveled = spacing - since;
+    while (traveled <= segment && points.length < limit) {
+      const t = traveled / segment;
+      points.push({
+        lat: prev.lat + (next.lat - prev.lat) * t,
+        lng: prev.lng + (next.lng - prev.lng) * t,
+      });
+      traveled += spacing;
+    }
+    since = (since + segment) % spacing;
+  }
+  const last = line[line.length - 1];
+  if (points.length < limit) points.push({ lat: last.lat, lng: last.lng });
+  return points;
+}
+
+function escapeOverpassRegex(value) {
+  return String(value).replace(/[\\^$.*+?()[\]{}|]/g, "\\$&");
+}
+
+function distanceToRoute(point, route, origin, destination) {
+  if (route?.coords?.length) {
+    let best = Infinity;
+    const step = Math.max(1, Math.floor(route.coords.length / 80));
+    for (let i = 0; i < route.coords.length; i += step) {
+      const [lat, lng] = route.coords[i];
+      best = Math.min(best, distanceMeters(point.lat, point.lng, lat, lng));
+    }
+    return best;
+  }
+  if (!origin || !destination) return Infinity;
+  return Math.min(
+    distanceMeters(point.lat, point.lng, origin.lat, origin.lng),
+    distanceMeters(point.lat, point.lng, destination.lat, destination.lng),
+    distanceMeters(point.lat, point.lng, (origin.lat + destination.lat) / 2, (origin.lng + destination.lng) / 2),
+  );
+}
+
+function pointsFromAvoidedRoute(route, streetName) {
+  if (!route?.steps?.length) return [];
+  const points = [];
+  for (const step of route.steps) {
+    const named = (step.streetNames || []).some((name) => streetsMatch(name, streetName));
+    const mentioned = String(step.instructionEn || "").toLowerCase().includes(String(streetName).toLowerCase());
+    if (!named && !mentioned) continue;
+    points.push({ lat: step.lat, lng: step.lng });
+  }
+  return points;
+}
+
+async function streetExcludeLocations(street, origin, destination) {
+  const mid = {
+    lat: (origin.lat + destination.lat) / 2,
+    lng: (origin.lng + destination.lng) / 2,
+  };
+  const span = distanceMeters(origin.lat, origin.lng, destination.lat, destination.lng);
+  const radius = Math.round(clamp(span + 900, 1200, 7000));
+  const pattern = escapeOverpassRegex(street.name);
+  const query = `[out:json][timeout:10];
+way(around:${radius},${mid.lat},${mid.lng})[highway][name~"${pattern}",i];
+out geom;`;
+  const points = pointsFromAvoidedRoute(lastAvoidRoute, street.name);
+  try {
+    const response = await fetch("https://overpass-api.de/api/interpreter", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8" },
+      body: `data=${encodeURIComponent(query)}`,
+    });
+    if (response.ok) {
+      const data = await response.json();
+      for (const element of data.elements || []) {
+        if (!streetsMatch(element.tags?.name, street.name)) continue;
+        const line = lineFromGeometry(element.geometry);
+        const sampled = sampleStreetPoints(line, 45, 40);
+        const nearRoute = lastAvoidRoute
+          ? sampled.filter((point) => distanceToRoute(point, lastAvoidRoute, origin, destination) < 180)
+          : sampled.filter((point) => distanceToRoute(point, null, origin, destination) < 700);
+        points.push(...(nearRoute.length ? nearRoute : sampled.slice(0, 4)));
+      }
+    }
+  } catch {
+    // Fall back to the picked street coordinate below.
+  }
+  if (!points.length && Number.isFinite(street.lat) && Number.isFinite(street.lng)) {
+    points.push({ lat: street.lat, lng: street.lng });
+  }
+  const unique = [];
+  for (const point of points) {
+    if (distanceMeters(point.lat, point.lng, origin.lat, origin.lng) < 90) continue;
+    if (unique.some((kept) => distanceMeters(kept.lat, kept.lng, point.lat, point.lng) < 35)) continue;
+    unique.push(point);
+  }
+  unique.sort((a, b) => distanceToRoute(a, lastAvoidRoute, origin, destination) - distanceToRoute(b, lastAvoidRoute, origin, destination));
+  return unique.slice(0, 24).map((point) => ({
+    lat: point.lat,
+    lon: point.lng,
+    street: street.name,
+    street_radius: 70,
+  }));
+}
+
+async function buildExcludeLocations(origin, destination) {
+  const locations = [];
+  for (const street of state.settings.avoidStreets) {
+    locations.push(...await streetExcludeLocations(street, origin, destination));
+    if (locations.length >= 70) break;
+  }
+  return locations.slice(0, 70);
+}
+
+function routeUsesAvoidedStreet(route) {
+  return routeHitsClosure(route);
+}
+
+async function searchAvoidStreets(query) {
+  const trimmed = query.trim();
+  if (trimmed.length < 2) {
+    els.avoidResults.replaceChildren();
+    return [];
+  }
+  if (avoidSearchAbort) avoidSearchAbort.abort();
+  avoidSearchAbort = new AbortController();
+  setSearchStatus(t("avoid.searching"));
+  const anchor = routeAnchor();
+  let url = `https://photon.komoot.io/api/?q=${encodeURIComponent(trimmed)}&limit=6`;
+  if (anchor) url += `&lat=${anchor.lat}&lon=${anchor.lng}`;
+  const response = await fetch(url, { signal: avoidSearchAbort.signal });
+  if (!response.ok) throw new Error("street search failed");
+  const data = await response.json();
+  const results = (data.features || []).map((feature) => {
+    const props = feature.properties || {};
+    const [lng, lat] = feature.geometry.coordinates;
+    const name = props.name || props.street || "";
+    const streetLike = props.osm_key === "highway" || props.type === "street" || (!props.housenumber && Boolean(name));
+    return {
+      name,
+      title: name,
+      subtitle: [props.city || props.locality || props.district, props.state, props.country].filter(Boolean).join(", "),
+      lat,
+      lng,
+      streetLike,
+    };
+  }).filter((item) => item.streetLike && item.name && Number.isFinite(item.lat) && Number.isFinite(item.lng));
+  els.avoidResults.replaceChildren();
+  for (const result of results) {
+    const item = document.createElement("li");
+    const button = document.createElement("button");
+    button.type = "button";
+    const title = document.createElement("strong");
+    title.textContent = result.title;
+    const subtitle = document.createElement("span");
+    subtitle.textContent = result.subtitle || t("search.address");
+    button.append(title, subtitle);
+    button.addEventListener("click", () => addAvoidStreet(result));
+    item.append(button);
+    els.avoidResults.append(item);
+  }
+  setSearchStatus(results.length ? t("search.found", { n: results.length }) : t("avoid.none"));
+  return results;
+}
+
+function recalculateForAvoid() {
+  if (state.nav.route) lastAvoidRoute = state.nav.route;
+  state.nav.route = null;
+  clearRouteLine();
+  if (state.nav.active && state.gps) state.nav.rerouteFromGps = true;
+  if (state.destination && routeOrigin()) fetchRoute({ previewOnly: !state.nav.active });
+}
+
+function currentRouteStreet() {
+  const route = state.nav.route?.steps?.length ? state.nav.route : lastAvoidRoute;
+  if (!route?.steps?.length) return "";
+  const guide = state.gps || state.routeStart;
+  if (!guide) return "";
+  const proj = nearestOnRoute(guide.lat, guide.lng, route.coords, route.cum);
+  let current = route.steps[0];
+  for (const step of route.steps) {
+    if (step.along <= proj.along + 8) current = step;
+    else break;
+  }
+  return (current.streetNames && current.streetNames[0]) || "";
+}
+
+async function lookupCurrentStreet() {
+  const point = state.gps || routeOrigin();
+  const fromRoute = currentRouteStreet();
+  if (fromRoute && point) return { name: fromRoute, lat: point.lat, lng: point.lng };
+  if (!point) return null;
+  const lang = currentLang === "ar" ? "ar" : "en";
+  const params = new URLSearchParams({
+    lat: String(point.lat),
+    lon: String(point.lng),
+    format: "jsonv2",
+    addressdetails: "1",
+    zoom: "17",
+    "accept-language": lang,
+  });
+  const response = await fetch(`https://nominatim.openstreetmap.org/reverse?${params}`, {
+    headers: { Accept: "application/json" },
+  });
+  if (!response.ok) throw new Error("street lookup failed");
+  const data = await response.json();
+  const name = data?.address?.road || data?.address?.pedestrian || data?.name || "";
+  if (!name) return null;
+  return { name, lat: point.lat, lng: point.lng };
+}
+
+async function avoidThisStreet() {
+  if (!state.nav.active) {
+    startClosureMark(els.avoidSearch.value.trim());
+    return;
+  }
+  setSearchStatus(t("avoid.lookingUp"));
+  try {
+    const points = routeStretchAhead(150);
+    const street = currentRouteStreet() || (await lookupCurrentStreet())?.name || "";
+    if (!points) {
+      setSearchStatus(t("avoid.noCurrent"));
+      return;
+    }
+    closureDraft = points;
+    closureLabel = street;
+    finishClosureMark();
+  } catch {
+    setSearchStatus(t("avoid.noCurrent"));
+  }
+}
+
+function addAvoidStreet(street) {
+  const name = String(street?.name || "").trim();
+  if (!name) {
+    setSearchStatus(t("avoid.needName"));
+    return;
+  }
+  els.avoidSearch.value = name;
+  els.avoidResults.replaceChildren();
+  if (Number.isFinite(Number(street.lat)) && Number.isFinite(Number(street.lng))) {
+    map.setView([Number(street.lat), Number(street.lng)], Math.max(map.getZoom(), 16));
+  }
+  startClosureMark(name);
+}
+
+async function addAvoidStreetFromInput() {
+  const typed = els.avoidSearch.value.trim();
+  if (typed.length < 2) {
+    startClosureMark();
+    return;
+  }
+  const first = els.avoidResults.querySelector("button");
+  if (first) {
+    first.click();
+    return;
+  }
+  try {
+    const results = await searchAvoidStreets(typed);
+    if (!results.length) {
+      startClosureMark(typed);
+      return;
+    }
+    addAvoidStreet(results[0]);
+  } catch (error) {
+    if (error.name === "AbortError") return;
+    startClosureMark(typed);
+  }
+}
+
+async function fetchRoute({ previewOnly = true } = {}) {
+  const origin = routeOrigin();
+  if (!state.destination || !origin) {
+    renderDestinationCard();
+    return false;
+  }
+  const requestId = state.nav.requestId + 1;
+  state.nav.requestId = requestId;
+  state.nav.rerouting = true;
+  renderDestinationCard();
+  const costing = state.settings.mode === "foot" ? "pedestrian" : "auto";
+  const originBlocked = state.settings.closures.some((closure) => pointHitsClosure(origin.lat, origin.lng, closure));
+  const departure = originBlocked && lastAvoidRoute
+    ? lastAvoidRoute.coords.find(([lat, lng]) => !state.settings.closures.some((closure) => pointHitsClosure(lat, lng, closure)))
+    : null;
+  const routeFrom = departure ? { ...origin, lat: departure[0], lng: departure[1] } : origin;
+  try {
+    const excludePolygons = closurePolygons();
+    if (requestId !== state.nav.requestId) return false;
+    const payload = {
+      locations: [
+        { lat: routeFrom.lat, lon: routeFrom.lng },
+        { lat: state.destination.lat, lon: state.destination.lng },
+      ],
+      costing,
+      directions_options: { units: "kilometers" },
+    };
+    if (excludePolygons.length) payload.exclude_polygons = excludePolygons;
+    const response = await fetch("https://valhalla1.openstreetmap.de/route", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const data = await response.json();
+    if (requestId !== state.nav.requestId) return false;
+    if (!data.trip?.legs?.[0]?.shape) throw new Error(data.error || "no route");
+    state.nav.route = buildRoute(data.trip);
+    if (excludePolygons.length && routeUsesAvoidedStreet(state.nav.route)) {
+      throw new Error("closed stretch still used");
+    }
+    if (state.nav.rerouteFromGps && state.gps) {
+      state.routeStart = {
+        lat: state.gps.lat,
+        lng: state.gps.lng,
+        name: t("start.yourLocation"),
+        source: "gps",
+      };
+      els.startSearch.value = t("start.yourLocation");
+      fillGpsAddress("start");
+    }
+    state.nav.routeError = false;
+    state.nav.spokenKey = "";
+    state.nav.spokenSoon = "";
+    state.nav.offRouteSince = 0;
+    drawRoute(state.nav.route);
+    renderDestinationCard();
+    if (!previewOnly) updateNavigation();
+    return true;
+  } catch {
+    if (requestId !== state.nav.requestId) return false;
+    state.nav.route = null;
+    state.nav.routeError = true;
+    clearRouteLine();
+    const failed = state.settings.closures.length ? t("avoid.blocked") : t("route.failed");
+    els.destinationMeta.textContent = failed;
+    setSearchStatus(failed);
+    if (state.nav.active) {
+      els.navInstruction.textContent = state.settings.closures.length ? t("avoid.blocked") : t("route.unavailable");
+    }
+    return false;
+  } finally {
+    if (requestId === state.nav.requestId) state.nav.rerouting = false;
+  }
+}
+
+function nextManeuver(route, along) {
+  for (let i = 0; i < route.steps.length; i += 1) {
+    const step = route.steps[i];
+    if (step.type === "depart" && along < 18) return { step, index: i };
+    if (step.type !== "depart" && step.along > along + 8) return { step, index: i };
+  }
+  const index = route.steps.length - 1;
+  return { step: route.steps[index], index };
+}
+
+function renderNavBanner({ kicker, distance, instruction, thenText, remaining }) {
+  els.navBanner.hidden = false;
+  els.navKicker.textContent = kicker;
+  els.navDistance.textContent = distance;
+  els.navInstruction.textContent = instruction;
+  els.navThen.textContent = thenText || "";
+  els.navThen.hidden = !thenText;
+  els.navRemaining.textContent = remaining || "";
+  els.muteVoice.textContent = state.settings.voice ? t("nav.mute") : t("nav.unmute");
+}
+
+function updateNavigation() {
+  if (!state.nav.active) {
+    if (!state.nav.arrived) els.navBanner.hidden = true;
+    return;
+  }
+  document.body.classList.add("navigating");
+  if (!state.destination) {
+    renderNavBanner({
+      kicker: t("nav.kicker"),
+      distance: "",
+      instruction: t("search.needDest"),
+      thenText: "",
+      remaining: "",
+    });
+    return;
+  }
+  if (!state.nav.route) {
+    renderNavBanner({
+      kicker: t("nav.kicker"),
+      distance: "",
+      instruction: state.nav.rerouting ? t("route.calculating") : t("nav.waitingRoute"),
+      thenText: "",
+      remaining: state.destination.name,
+    });
+    return;
+  }
+
+  const route = state.nav.route;
+  const guide = state.gps || state.routeStart;
+  if (!guide) {
+    renderNavBanner({
+      kicker: t("nav.kicker"),
+      distance: "",
+      instruction: t("search.needStart"),
+      thenText: "",
+      remaining: state.destination.name,
+    });
+    return;
+  }
+  const proj = nearestOnRoute(guide.lat, guide.lng, route.coords, route.cum);
+  const total = route.cum[route.cum.length - 1] || route.distance;
+  const remaining = Math.max(0, total - proj.along);
+  const destDistance = distanceMeters(guide.lat, guide.lng, state.destination.lat, state.destination.lng);
+  const remainingSeconds = total > 0 ? route.duration * (remaining / total) : 0;
+
+  if (state.gps && (remaining < 22 || destDistance < 28)) {
+    state.nav.arrived = true;
+    state.nav.active = false;
+    document.body.classList.remove("navigating");
+    renderNavBanner({
+      kicker: t("nav.arrivedKicker"),
+      distance: formatDistance(destDistance),
+      instruction: t("nav.arrived", { name: state.destination.name }),
+      thenText: "",
+      remaining: "",
+    });
+    speak(t("nav.arrived", { name: state.destination.name }));
+    renderDestinationCard();
+    return;
+  }
+
+  const onRouteLimit = Math.max(state.settings.mode === "foot" ? 40 : 55, ((state.gps && state.gps.accuracy) || 0) * 1.8);
+  const joiningRoute = proj.along < 60 && proj.distance <= 140;
+  if (state.gps && state.routeStart?.source === "gps" && proj.distance > onRouteLimit && !joiningRoute) {
+    if (!state.nav.offRouteSince) state.nav.offRouteSince = Date.now();
+    renderNavBanner({
+      kicker: t("nav.offRoute"),
+      distance: formatDistance(proj.distance),
+      instruction: t("nav.recalc"),
+      thenText: "",
+      remaining: t("nav.left", { distance: formatDistance(remaining), duration: formatDuration(remainingSeconds), name: state.destination.name }),
+    });
+    if (Date.now() - state.nav.offRouteSince > 6000 && !state.nav.rerouting) {
+      speak(t("nav.recalculating"));
+      state.nav.rerouteFromGps = true;
+      fetchRoute({ previewOnly: false });
+    }
+    return;
+  }
+  state.nav.offRouteSince = 0;
+
+  const upcoming = nextManeuver(route, proj.along);
+  const toManeuver = Math.max(0, upcoming.step.along - proj.along);
+  const following = route.steps[upcoming.index + 1];
+  const modeLabel = state.settings.mode === "foot" ? t("nav.walking") : t("nav.driving");
+  renderNavBanner({
+    kicker: modeLabel,
+    distance: toManeuver < 12 ? t("nav.now") : t("nav.in", { distance: formatDistance(toManeuver) }),
+    instruction: upcoming.step.instruction,
+    thenText: following ? t("nav.then", { instruction: following.instruction }) : "",
+    remaining: state.gps
+      ? t("nav.left", { distance: formatDistance(remaining), duration: formatDuration(remainingSeconds), name: state.destination.name })
+      : t("nav.liveNeedsGps"),
+  });
+
+  const key = `${upcoming.index}:${upcoming.step.instruction}`;
+  const soonAt = state.settings.mode === "foot" ? 30 : 80;
+  if (state.nav.spokenKey !== key) {
+    speak(toManeuver > soonAt ? `${t("nav.in", { distance: formatDistance(toManeuver) })}, ${upcoming.step.instruction}` : upcoming.step.instruction);
+    state.nav.spokenKey = key;
+    state.nav.spokenSoon = toManeuver <= soonAt ? key : "";
+  } else if (toManeuver <= soonAt && state.nav.spokenSoon !== key) {
+    speak(upcoming.step.instruction);
+    state.nav.spokenSoon = key;
+  }
+}
+
+async function startNavigation() {
+  if (!state.destination) return;
+  if (!state.routeStart && state.gps) {
+    state.routeStart = {
+      lat: state.gps.lat,
+      lng: state.gps.lng,
+      name: t("start.yourLocation"),
+      source: "gps",
+    };
+    els.startSearch.value = t("start.yourLocation");
+    fillGpsAddress("start");
+  }
+  if (!state.routeStart) {
+    setSearchStatus(t("search.needStart"));
+    renderDestinationCard();
+    return;
+  }
+  state.preview = null;
+  state.nav.rerouteFromGps = false;
+  showStartMarker();
+  state.nav.active = true;
+  state.nav.arrived = false;
+  state.nav.follow = true;
+  state.nav.spokenKey = "";
+  state.nav.spokenSoon = "";
+  document.body.classList.add("navigating");
+  renderList();
+  if (state.nav.rerouting) {
+    await new Promise((resolve) => {
+      const started = Date.now();
+      const tick = () => {
+        if (!state.nav.rerouting || Date.now() - started > 12000) resolve();
+        else setTimeout(tick, 100);
+      };
+      tick();
+    });
+  }
+  const ok = state.nav.route ? true : await fetchRoute({ previewOnly: false });
+  if (!ok && !state.nav.route) {
+    renderDestinationCard();
+    updateNavigation();
+    return;
+  }
+  if (state.gps) {
+    map.setView([state.gps.lat, state.gps.lng], state.settings.mode === "foot" ? 17 : 16);
+  } else if (routeLine) {
+    map.fitBounds(routeLine.getBounds(), { padding: [48, 48], maxZoom: 16 });
+  }
+  updateNavigation();
+  renderDestinationCard();
+}
+
+function stopNavigation({ keepDestination = true } = {}) {
+  state.nav.active = false;
+  state.nav.arrived = false;
+  state.nav.follow = true;
+  state.nav.offRouteSince = 0;
+  document.body.classList.remove("navigating");
+  els.navBanner.hidden = true;
+  if (window.speechSynthesis) window.speechSynthesis.cancel();
+  if (!keepDestination) state.nav.route = null;
+  renderDestinationCard();
+}
+
+function syncModeButtons() {
+  document.querySelectorAll(".mode-btn").forEach((button) => {
+    button.setAttribute("aria-pressed", button.dataset.mode === state.settings.mode ? "true" : "false");
+  });
+}
+
+async function fillGpsAddress(which) {
+  const point = which === "dest" ? state.destination : (state.routeStart || state.gps);
+  if (!point) return "";
+  const lat = point.lat;
+  const lng = point.lng;
+  const lang = currentLang;
+  try {
+    const address = await reverseGeocode(lat, lng);
+    if (which === "start" && state.routeStart?.source === "gps") {
+      state.routeStart.name = address;
+      els.startSearch.value = address;
+    }
+    if (which === "dest" && state.destination?.source === "gps") {
+      state.destination.name = address;
+      els.addressSearch.value = address;
+      renderDestinationCard();
+    }
+    if (lang !== currentLang) return fillGpsAddress(which);
+    return address;
+  } catch {
+    return "";
+  }
+}
+
+async function useGpsForStart() {
+  if (!state.gps) {
+    setSearchStatus(gpsMessage() || t("gps.waiting"));
+    return;
+  }
+  setSearchStatus(t("search.locating"));
+  setRouteStart({
+    lat: state.gps.lat,
+    lng: state.gps.lng,
+    name: t("start.yourLocation"),
+    source: "gps",
+  });
+  const address = await fillGpsAddress("start");
+  if (address) setSearchStatus(t("search.startAddress", { address }));
+  else setSearchStatus(t("search.reverseFailed"));
+}
+
+async function runStartSearch(query) {
+  const trimmed = query.trim();
+  if (trimmed.length < 3 || trimmed === t("start.yourLocation")) {
+    els.startResults.replaceChildren();
+    return;
+  }
+  if (startSearchAbort) startSearchAbort.abort();
+  startSearchAbort = new AbortController();
+  setSearchStatus(t("search.startSearching"));
+  try {
+    let url = `https://photon.komoot.io/api/?q=${encodeURIComponent(trimmed)}&limit=6`;
+    if (state.gps) url += `&lat=${state.gps.lat}&lon=${state.gps.lng}`;
+    const response = await fetch(url, { signal: startSearchAbort.signal });
+    if (!response.ok) throw new Error("search failed");
+    const data = await response.json();
+    const results = (data.features || []).map((feature) => {
+      const [lng, lat] = feature.geometry.coordinates;
+      const label = photonLabel(feature.properties || {});
+      return { title: label.title, subtitle: label.subtitle || t("search.address"), name: label.title, lat, lng, source: "search" };
+    }).filter((item) => Number.isFinite(item.lat) && Number.isFinite(item.lng));
+    els.startResults.replaceChildren();
+    for (const result of results) {
+      const item = document.createElement("li");
+      const button = document.createElement("button");
+      button.type = "button";
+      const title = document.createElement("strong");
+      title.textContent = result.title;
+      const subtitle = document.createElement("span");
+      subtitle.textContent = result.subtitle;
+      button.append(title, subtitle);
+      button.addEventListener("click", () => setRouteStart(result));
+      item.append(button);
+      els.startResults.append(item);
+    }
+    setSearchStatus(results.length ? t("search.startFound", { n: results.length }) : t("search.startNone"));
+  } catch (error) {
+    if (error.name === "AbortError") return;
+    setSearchStatus(t("search.startFailed"));
+  }
+}
+
+els.startSearch.addEventListener("input", () => {
+  clearTimeout(startSearchTimer);
+  startSearchTimer = setTimeout(() => runStartSearch(els.startSearch.value), 320);
+});
+
+els.startSearch.addEventListener("keydown", (event) => {
+  if (event.key !== "Enter") return;
+  event.preventDefault();
+  const first = els.startResults.querySelector("button");
+  if (first) first.click();
+  else runStartSearch(els.startSearch.value);
+});
+
+els.useGpsStart.addEventListener("click", () => useGpsForStart());
+
+async function useGpsForDest() {
+  if (!state.gps) {
+    setSearchStatus(gpsMessage() || t("gps.waiting"));
+    return;
+  }
+  setSearchStatus(t("search.locating"));
+  const address = await reverseGeocode(state.gps.lat, state.gps.lng).catch(() => "");
+  if (!address) {
+    setSearchStatus(t("search.reverseFailed"));
+    return;
+  }
+  els.addressSearch.value = address;
+  selectDestination({
+    name: address,
+    lat: state.gps.lat,
+    lng: state.gps.lng,
+    source: "gps",
+  });
+}
+
+function placeGpsButton() {
+  els.addressSearch.closest("label").after(els.useGpsActive);
+  els.useGpsActive.hidden = false;
+}
+
+function hideGpsButton() {
+  if (document.activeElement === els.useGpsActive) return;
+  if (document.activeElement === els.addressSearch) return;
+  els.useGpsActive.hidden = true;
+}
+
+els.addressSearch.addEventListener("focus", () => placeGpsButton());
+els.addressSearch.addEventListener("blur", () => setTimeout(hideGpsButton, 0));
+els.useGpsActive.addEventListener("mousedown", (event) => event.preventDefault());
+els.useGpsActive.addEventListener("click", () => useGpsForDest());
+
+async function lookupPlace(query, { includeSaved = false } = {}) {
+  const trimmed = query.trim();
+  if (includeSaved) {
+    const saved = localMatches(trimmed)[0];
+    if (saved) return saved;
+  }
+  let url = `https://photon.komoot.io/api/?q=${encodeURIComponent(trimmed)}&limit=1`;
+  if (state.gps) url += `&lat=${state.gps.lat}&lon=${state.gps.lng}`;
+  const response = await fetch(url);
+  if (!response.ok) throw new Error("lookup failed");
+  const data = await response.json();
+  const feature = data.features && data.features[0];
+  if (!feature) return null;
+  const [lng, lat] = feature.geometry.coordinates;
+  const label = photonLabel(feature.properties || {});
+  return { title: label.title, name: label.title, lat, lng, source: "search" };
+}
+
+async function resolveStartInput() {
+  const typed = els.startSearch.value.trim();
+  if (state.routeStart && (!typed || typed === startDisplayName(state.routeStart) || typed === state.routeStart.name)) {
+    return state.routeStart;
+  }
+  if (!typed || typed === t("start.yourLocation")) {
+    if (!state.gps) return null;
+    const address = state.routeStart?.source === "gps" && state.routeStart.name && state.routeStart.name !== t("start.yourLocation")
+      ? state.routeStart.name
+      : (await reverseGeocode(state.gps.lat, state.gps.lng).catch(() => t("start.yourLocation")));
+    return { lat: state.gps.lat, lng: state.gps.lng, name: address, source: "gps" };
+  }
+  if (typed.length < 3) return null;
+  return lookupPlace(typed);
+}
+
+async function resolveDestInput() {
+  const typedNew = els.newAddress ? els.newAddress.value.trim() : "";
+  if (typedNew.length >= 3 && (!state.destination || typedNew !== state.destination.name)) {
+    const found = await lookupPlace(typedNew);
+    if (found) return found;
+  }
+  const typed = els.addressSearch.value.trim();
+  if (state.destination && (!typed || typed === state.destination.name)) return state.destination;
+  if (typed.length < 3) return typedNew.length >= 3 ? lookupPlace(typedNew) : null;
+  return lookupPlace(typed, { includeSaved: true });
+}
+
+async function goToNewAddress() {
+  const typed = els.newAddress.value.trim();
+  if (typed.length < 3) {
+    setSearchStatus(t("newAddr.need"));
+    return;
+  }
+  setSearchStatus(t("newAddr.looking"));
+  try {
+    const dest = await lookupPlace(typed);
+    if (!dest) {
+      setSearchStatus(t("newAddr.none"));
+      return;
+    }
+    const start = await resolveStartInput();
+    if (start) setRouteStart(start, { refetch: false });
+    selectDestination(dest);
+    els.newAddress.value = dest.name || typed;
+    showStartMarker();
+    if (!routeOrigin()) {
+      setSearchStatus(t("route.needStart"));
+      return;
+    }
+    const ok = await fetchRoute({ previewOnly: true });
+    if (ok) setSearchStatus(t("newAddr.set", { name: state.destination.name }));
+  } catch {
+    setSearchStatus(t("search.failed"));
+  }
+}
+
+async function startFromFields() {
+  setSearchStatus(t("search.resolving"));
+  try {
+    const start = await resolveStartInput();
+    const dest = await resolveDestInput();
+    if (!start) {
+      setSearchStatus(t("search.needStart"));
+      return;
+    }
+    if (!dest) {
+      setSearchStatus(t("search.needDest"));
+      return;
+    }
+    setRouteStart(start, { refetch: false });
+    state.nav.route = null;
+    selectDestination(dest, { start: true });
+  } catch {
+    setSearchStatus(t("search.failed"));
+  }
+}
+
+function refreshLanguageUi() {
+  applyStaticI18n();
+  els.radiusReadout.textContent = `${state.settings.defaultRadius} ${t("unit.m")}`;
+  if (state.editingId) {
+    els.formTitle.textContent = t("form.editTitle");
+    els.saveBtn.textContent = t("form.update");
+  }
+  els.togglePin.textContent = els.pin.type === "text" ? t("form.hide") : t("form.show");
+  syncArmUi();
+  if (state.routeStart?.source === "gps") {
+    els.startSearch.value = state.routeStart.name || t("start.yourLocation");
+    fillGpsAddress("start");
+  }
+  if (state.destination?.source === "gps") fillGpsAddress("dest");
+  if (state.nav.route) {
+    for (const step of state.nav.route.steps) {
+      step.instruction = localizeInstruction(step.instructionEn || step.instruction);
+    }
+  }
+  renderList();
+  renderStatus();
+  renderAvoidList();
+  if (els.avoidCurrent) els.avoidCurrent.textContent = t("avoid.current");
+  if (els.avoidClosed) els.avoidClosed.textContent = t("avoid.closed");
+  syncClosureUi();
+  drawClosures();
+  renderDestinationCard();
+  showStartMarker();
+  showDestinationMarker();
+  renderArrival(activeMatches(effectivePosition()));
+  updateNavigation();
+  if (!state.destination) setSearchStatus(t("search.hint"));
+}
+
+els.langSelect.addEventListener("change", () => {
+  setLanguage(els.langSelect.value);
+  refreshLanguageUi();
+});
+
+els.routeStart.addEventListener("click", () => startFromFields());
+
+els.addressSearch.addEventListener("input", () => {
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(() => runSearch(els.addressSearch.value), 320);
+});
+
+els.addressSearch.addEventListener("keydown", (event) => {
+  if (event.key !== "Enter") return;
+  event.preventDefault();
+  const first = els.searchResults.querySelector("button");
+  if (first) first.click();
+  else runSearch(els.addressSearch.value);
+});
+
+els.newAddress.addEventListener("keydown", (event) => {
+  if (event.key !== "Enter") return;
+  event.preventDefault();
+  goToNewAddress();
+});
+
+els.newAddressGo.addEventListener("click", () => goToNewAddress());
+
+els.avoidSearch.addEventListener("input", () => {
+  clearTimeout(avoidSearchTimer);
+  avoidSearchTimer = setTimeout(() => {
+    searchAvoidStreets(els.avoidSearch.value).catch((error) => {
+      if (error.name === "AbortError") return;
+      setSearchStatus(t("avoid.failed"));
+    });
+  }, 320);
+});
+
+els.avoidSearch.addEventListener("keydown", (event) => {
+  if (event.key !== "Enter") return;
+  event.preventDefault();
+  addAvoidStreetFromInput();
+});
+
+els.avoidAdd.addEventListener("click", () => addAvoidStreetFromInput());
+els.avoidCurrent.addEventListener("click", () => {
+  if (state.closing) finishClosureMark();
+  else startClosureMark(els.avoidSearch.value.trim());
+});
+els.avoidClosed.addEventListener("click", () => avoidThisStreet());
+els.avoidFinish.addEventListener("click", () => finishClosureMark());
+els.avoidCancel.addEventListener("click", () => cancelClosureMark());
+
+document.querySelectorAll(".mode-btn").forEach((button) => {
+  button.addEventListener("click", () => {
+    state.settings.mode = button.dataset.mode === "foot" ? "foot" : "driving";
+    persist();
+    syncModeButtons();
+    state.nav.route = null;
+    clearRouteLine();
+    if (state.destination && routeOrigin()) fetchRoute({ previewOnly: !state.nav.active });
+  });
+});
+
+els.startNav.addEventListener("click", () => startFromFields());
+els.clearDest.addEventListener("click", clearDestination);
+els.saveDest.addEventListener("click", () => {
+  if (!state.destination) return;
+  els.name.value = state.destination.name.slice(0, 80);
+  setDraft(state.destination.lat, state.destination.lng);
+  showFormMessage(t("form.destCopied"), "good");
+  els.form.scrollIntoView({ block: "nearest" });
+});
+
+els.voiceToggle.addEventListener("change", () => {
+  state.settings.voice = els.voiceToggle.checked;
+  persist();
+  if (!state.settings.voice && window.speechSynthesis) window.speechSynthesis.cancel();
+  els.muteVoice.textContent = state.settings.voice ? t("nav.mute") : t("nav.unmute");
+});
+
+els.muteVoice.addEventListener("click", () => {
+  state.settings.voice = !state.settings.voice;
+  els.voiceToggle.checked = state.settings.voice;
+  persist();
+  if (!state.settings.voice && window.speechSynthesis) window.speechSynthesis.cancel();
+  els.muteVoice.textContent = state.settings.voice ? t("nav.mute") : t("nav.unmute");
+});
+
+els.endNav.addEventListener("click", () => stopNavigation());
+
+map.on("dragstart", () => {
+  if (state.nav.active) state.nav.follow = false;
+});
+
+els.form.addEventListener("submit", (event) => {
+  event.preventDefault();
+  const result = readForm();
+  if (result.error) {
+    showFormMessage(result.error, "");
+    return;
+  }
+  const wasEdit = Boolean(state.editingId);
+  const place = upsertPlace(result.value);
+  if (!place) return;
+  resetForm();
+  renderList();
+  refreshPositionUi();
+  focusPlace(place.id);
+  showFormMessage(wasEdit ? t("form.updated", { name: place.name }) : t("form.saved", { name: place.name }), "good");
+});
+
+els.cancelEdit.addEventListener("click", resetForm);
+
+els.togglePin.addEventListener("click", () => {
+  const showing = els.pin.type === "text";
+  els.pin.type = showing ? "password" : "text";
+  els.togglePin.textContent = showing ? t("form.show") : t("form.hide");
+});
+
+els.useGps.addEventListener("click", () => {
+  if (!state.gps) {
+    showFormMessage(gpsMessage() || t("gps.waiting"), "");
+    return;
+  }
+  state.armed = false;
+  syncArmUi();
+  setDraft(state.gps.lat, state.gps.lng);
+  if (state.gps.accuracy > 80) {
+    showFormMessage(t("form.gpsWeak", { n: Math.round(state.gps.accuracy) }), "warn");
+  } else {
+    showFormMessage(t("form.gpsSet", { n: Math.round(state.gps.accuracy) }), "good");
+  }
+});
+
+els.armMap.addEventListener("click", () => {
+  state.armed = !state.armed;
+  syncArmUi();
+});
+
+function syncDraftFromInputs() {
+  const lat = Number(els.lat.value);
+  const lng = Number(els.lng.value);
+  if (!Number.isFinite(lat) || !Number.isFinite(lng)) return;
+  if (Math.abs(lat) > 90 || Math.abs(lng) > 180) return;
+  setDraft(lat, lng, { pan: false });
+}
+
+els.lat.addEventListener("change", syncDraftFromInputs);
+els.lng.addEventListener("change", syncDraftFromInputs);
+
+els.defaultRadius.addEventListener("input", () => {
+  state.settings.defaultRadius = Number(els.defaultRadius.value);
+  els.radiusReadout.textContent = `${state.settings.defaultRadius} ${t("unit.m")}`;
+  persist();
+  renderList();
+  refreshPositionUi();
+});
+
+els.placeList.addEventListener("click", (event) => {
+  const button = event.target.closest("button");
+  if (!button) return;
+  const item = button.closest(".place");
+  if (!item) return;
+  const place = state.places.find((entry) => entry.id === item.dataset.id);
+  if (!place) return;
+  const action = button.dataset.action;
+  if (action === "focus") {
+    focusPlace(place.id);
+  } else if (action === "reveal") {
+    if (state.revealed.has(place.id)) state.revealed.delete(place.id);
+    else state.revealed.add(place.id);
+    renderList();
+  } else if (action === "navigate") {
+    selectDestination({
+      name: place.name,
+      lat: place.lat,
+      lng: place.lng,
+      source: "saved",
+    }, { start: true });
+  } else if (action === "edit") {
+    fillForm(place);
+  } else if (action === "preview") {
+    if (state.preview && state.preview.id === place.id) {
+      state.preview = null;
+    } else {
+      state.preview = { id: place.id, lat: place.lat, lng: place.lng };
+      focusPlace(place.id);
+    }
+    renderList();
+    refreshPositionUi();
+  } else if (action === "delete") {
+    if (!window.confirm(t("place.deleteConfirm", { name: place.name }))) return;
+    state.places = state.places.filter((entry) => entry.id !== place.id);
+    state.revealed.delete(place.id);
+    state.latched.delete(place.id);
+    state.snoozed.delete(place.id);
+    if (state.preview && state.preview.id === place.id) state.preview = null;
+    if (state.editingId === place.id) resetForm();
+    persist();
+    renderList();
+    refreshPositionUi();
+  }
+});
+
+els.stopPreview.addEventListener("click", () => {
+  state.preview = null;
+  renderList();
+  refreshPositionUi();
+});
+
+els.recenter.addEventListener("click", () => {
+  const pos = state.nav.active ? state.gps : (state.preview || state.gps);
+  if (!pos) {
+    showFormMessage(gpsMessage() || t("gps.none"), "");
+    return;
+  }
+  if (state.nav.active) state.nav.follow = true;
+  map.setView([pos.lat, pos.lng], Math.max(map.getZoom(), 16));
+});
+
+els.exportBtn.addEventListener("click", exportPlaces);
+els.importFile.addEventListener("change", () => {
+  const file = els.importFile.files && els.importFile.files[0];
+  els.importFile.value = "";
+  if (file) importPlaces(file);
+});
+
+map.on("click", (event) => {
+  if (state.closing) {
+    addClosurePoint(event.latlng);
+    return;
+  }
+  if (!state.armed) return;
+  setDraft(event.latlng.lat, event.latlng.lng);
+  state.armed = false;
+  syncArmUi();
+  showFormMessage(t("form.spotSet"), "good");
+});
+
+window.addEventListener("resize", () => {
+  map.invalidateSize();
+  if (!routeLine || state.nav.active) return;
+  const bounds = routeLine.getBounds();
+  if (state.destination) bounds.extend([state.destination.lat, state.destination.lng]);
+  if (state.routeStart) bounds.extend([state.routeStart.lat, state.routeStart.lng]);
+  else if (state.gps) bounds.extend([state.gps.lat, state.gps.lng]);
+  map.fitBounds(bounds, { padding: window.innerWidth < 800 ? [48, 48] : [72, 72], maxZoom: 16 });
+});
+
+applyStaticI18n();
+load();
+els.defaultRadius.value = String(state.settings.defaultRadius);
+els.radiusReadout.textContent = `${state.settings.defaultRadius} ${t("unit.m")}`;
+els.voiceToggle.checked = state.settings.voice;
+syncModeButtons();
+renderAvoidList();
+drawClosures();
+syncClosureUi();
+renderList();
+syncMarkers();
+if (state.places.length) {
+  const bounds = L.latLngBounds(state.places.map((place) => [place.lat, place.lng]));
+  map.fitBounds(bounds.pad(0.4), { maxZoom: 16 });
+}
+startGps();
+setTimeout(() => map.invalidateSize(), 150);

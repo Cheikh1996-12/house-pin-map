@@ -1,0 +1,6 @@
+services:
+  - type: web
+    name: house-pin-map
+    runtime: static
+    buildCommand: echo static
+    staticPublishPath: .

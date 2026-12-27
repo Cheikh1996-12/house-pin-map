@@ -1,0 +1,8 @@
+certs/
+*.pfx
+*.pem
+*.cer
+node_modules/
+.env
+.env.*
+.DS_Store

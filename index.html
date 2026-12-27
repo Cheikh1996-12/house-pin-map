@@ -1,0 +1,216 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#121411">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="House PINs">
+  <title>House PINs</title>
+  <script>
+    try {
+      const lang = localStorage.getItem("house-pin-map.lang") === "ar" ? "ar" : "en";
+      document.documentElement.lang = lang;
+      document.documentElement.dir = lang === "ar" ? "rtl" : "ltr";
+    } catch (error) {}
+  </script>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect fill='%23121411' width='32' height='32' rx='6'/%3E%3Cpath fill='%23e4a15a' d='M16 5l9 7v13H7V12z'/%3E%3Crect fill='%23121411' x='13' y='16' width='6' height='9'/%3E%3C/svg%3E">
+  <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+  <link rel="manifest" href="manifest.json">
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div id="app">
+    <aside class="panel">
+      <header class="panel-head">
+        <div class="lang-row">
+          <p class="eyebrow" data-i18n="eyebrow">On arrival</p>
+          <label class="lang-switch">
+            <span data-i18n="lang.label">Language</span>
+            <select id="lang-select" aria-label="Language" data-i18n-aria="lang.label">
+              <option value="en">English</option>
+              <option value="ar">العربية</option>
+            </select>
+          </label>
+        </div>
+        <h1 data-i18n="title">House PINs</h1>
+        <p class="lede" data-i18n="lede">Search any address for live directions, and save a door code with the spot it belongs to. When you walk up to that spot, the PIN shows itself.</p>
+      </header>
+
+      <section class="search">
+        <h2 data-i18n="search.heading">Go to an address</h2>
+        <div class="start-field">
+          <label>
+            <span data-i18n="start.label">Starting point</span>
+            <input id="start-search" type="search" autocomplete="off" placeholder="Your location, or search a start address" data-i18n-placeholder="start.placeholder">
+          </label>
+          <div class="form-actions">
+            <button type="button" id="use-gps-start" class="btn secondary" data-i18n="start.useGps">Use my location</button>
+          </div>
+        </div>
+        <ul id="start-results" class="search-results"></ul>
+        <div class="dest-field">
+          <label>
+            <span data-i18n="dest.label">Destination</span>
+            <input id="address-search" type="search" autocomplete="off" placeholder="Street, city, or saved house" data-i18n-placeholder="dest.placeholder">
+          </label>
+        </div>
+        <button type="button" id="use-gps-active" class="btn secondary use-gps-active" data-i18n="dest.useGps" hidden>Use my location</button>
+        <ul id="search-results" class="search-results"></ul>
+        <div class="new-address-field">
+          <label>
+            <span data-i18n="newAddr.label">New address</span>
+            <input id="new-address" type="search" autocomplete="street-address" placeholder="Type a full street address" data-i18n-placeholder="newAddr.placeholder">
+          </label>
+          <button type="button" id="new-address-go" class="btn secondary" data-i18n="newAddr.go">Go to this address</button>
+        </div>
+        <div class="mode-row" role="group" aria-label="Travel mode" data-i18n-aria="mode.label">
+          <button type="button" class="btn secondary mode-btn" data-mode="driving" aria-pressed="true" data-i18n="mode.drive">Drive</button>
+          <button type="button" class="btn secondary mode-btn" data-mode="foot" aria-pressed="false" data-i18n="mode.walk">Walk</button>
+        </div>
+        <div class="avoid-field">
+          <label>
+            <span data-i18n="avoid.label">Closed stretches</span>
+            <input id="avoid-search" type="search" autocomplete="off" placeholder="Optional name for the closed stretch" data-i18n-placeholder="avoid.placeholder">
+          </label>
+          <button type="button" id="avoid-add" class="btn secondary" data-i18n="avoid.add">Use name</button>
+        </div>
+        <button type="button" id="avoid-current" class="btn secondary avoid-current" data-i18n="avoid.current">Mark closed on map</button>
+        <div class="avoid-draw-actions" id="avoid-draw-actions" hidden>
+          <button type="button" id="avoid-finish" class="btn primary" data-i18n="avoid.finish">Finish closure</button>
+          <button type="button" id="avoid-cancel" class="btn secondary" data-i18n="avoid.cancel">Cancel</button>
+        </div>
+        <p id="avoid-hint" class="hint" data-i18n="avoid.hint">Tap the map to mark a closed stretch or area. Two taps close that segment. Extra taps draw a longer closure.</p>
+        <ul id="avoid-results" class="search-results"></ul>
+        <ul id="avoid-list" class="avoid-list"></ul>
+        <button type="button" id="route-start" class="btn primary" data-i18n="nav.start">Start</button>
+        <p id="search-status" class="hint" aria-live="polite" data-i18n="search.hint">Type a start and a destination, pick each from the list, then press Start.</p>
+        <div id="destination-card" class="destination-card" hidden>
+          <p id="destination-name" class="destination-name"></p>
+          <p id="destination-meta" class="hint"></p>
+          <div class="form-actions">
+            <button type="button" id="start-nav" class="btn primary" data-i18n="nav.start">Start</button>
+            <button type="button" id="save-dest" class="btn secondary" data-i18n="savePinHere">Save PIN here</button>
+          </div>
+          <button type="button" id="clear-dest" class="text-btn" data-i18n="clearDest">Clear destination</button>
+        </div>
+        <label class="voice-toggle">
+          <input id="voice-toggle" type="checkbox" checked>
+          <span data-i18n="voice.speak">Speak turn-by-turn directions</span>
+        </label>
+      </section>
+
+      <section class="status-card" aria-live="polite">
+        <p id="gps-status" class="gps-status" data-i18n="gps.requesting">Requesting your location…</p>
+        <p id="nearest-status" class="nearest-status"></p>
+      </section>
+
+      <form id="place-form" class="place-form">
+        <div class="form-title-row">
+          <h2 id="form-title" data-i18n="form.saveTitle">Save a house</h2>
+          <button type="button" id="cancel-edit" class="text-btn" hidden data-i18n="form.cancel">Cancel</button>
+        </div>
+
+        <label>
+          <span data-i18n="form.name">Name</span>
+          <input id="name" name="name" type="text" maxlength="80" required autocomplete="off" placeholder="Front gate, Oak Street" data-i18n-placeholder="form.namePlaceholder">
+        </label>
+
+        <label>
+          <span data-i18n="form.pin">PIN</span>
+          <span class="pin-field">
+            <input id="pin" name="pin" type="password" maxlength="32" required autocomplete="off" placeholder="Door or gate code" data-i18n-placeholder="form.pinPlaceholder" inputmode="text">
+            <button type="button" id="toggle-pin" class="text-btn" data-i18n="form.show">Show</button>
+          </span>
+        </label>
+
+        <label>
+          <span><span data-i18n="form.notes">Notes</span> <span class="optional" data-i18n="form.optional">optional</span></span>
+          <input id="notes" name="notes" type="text" maxlength="200" autocomplete="off" placeholder="Side door, box on the left" data-i18n-placeholder="form.notesPlaceholder">
+        </label>
+
+        <label>
+          <span><span data-i18n="form.radius">Custom radius</span> <span class="optional" data-i18n="form.radiusOptional">meters, optional</span></span>
+          <input id="radius" name="radius" type="number" min="10" max="500" step="5" inputmode="numeric" placeholder="Uses the default" data-i18n-placeholder="form.radiusPlaceholder">
+        </label>
+
+        <div class="coord-row">
+          <label>
+            <span data-i18n="form.lat">Latitude</span>
+            <input id="lat" name="lat" type="number" step="any" inputmode="decimal" placeholder="—">
+          </label>
+          <label>
+            <span data-i18n="form.lng">Longitude</span>
+            <input id="lng" name="lng" type="number" step="any" inputmode="decimal" placeholder="—">
+          </label>
+        </div>
+
+        <div class="form-actions">
+          <button type="button" id="use-gps" class="btn secondary" data-i18n="form.useGps">Use my location</button>
+          <button type="button" id="arm-map" class="btn secondary" aria-pressed="false" data-i18n="form.placeOnMap">Place on map</button>
+        </div>
+        <p id="arm-hint" class="hint" hidden data-i18n="form.armHint">Click the map to drop the spot. Drag the marker if it needs a nudge.</p>
+
+        <p id="form-message" class="form-message" role="alert" hidden></p>
+        <button type="submit" class="btn primary" id="save-btn" data-i18n="form.save">Save house</button>
+      </form>
+
+      <section class="settings">
+        <div class="settings-label">
+          <h2 data-i18n="settings.distance">Detection distance</h2>
+          <output id="radius-readout" for="default-radius">50 m</output>
+        </div>
+        <input id="default-radius" type="range" min="15" max="200" step="5" value="50" aria-label="Default detection distance in meters" data-i18n-aria="settings.distanceAria">
+        <p class="hint" data-i18n="settings.hint">A house is recognized when you are inside its radius and GPS is precise enough to trust.</p>
+      </section>
+
+      <section class="saved">
+        <h2><span data-i18n="saved.heading">Saved houses</span> <span id="place-count" class="optional"></span></h2>
+        <p id="empty-state" class="hint" data-i18n="saved.empty">Nothing saved yet. Add a house above, then walk up to it.</p>
+        <ul id="place-list" class="place-list"></ul>
+      </section>
+
+      <footer class="panel-foot">
+        <p class="hint" data-i18n="footer.privacy">PINs stay in this browser on this device. Anyone who can open this profile can read them. Export a backup if you want a copy.</p>
+        <div class="foot-actions">
+          <button type="button" id="export-btn" class="btn secondary" data-i18n="export">Export</button>
+          <label class="btn secondary file-btn">
+            <span data-i18n="import">Import</span>
+            <input id="import-file" type="file" accept="application/json,.json" hidden>
+          </label>
+        </div>
+      </footer>
+    </aside>
+
+    <main class="map-wrap">
+      <div id="map" role="application" aria-label="Map of saved houses" data-i18n-aria="map.label"></div>
+      <div id="preview-banner" class="preview-banner" hidden>
+        <p data-i18n="preview.text">Previewing a saved spot. Detection is using that position instead of GPS.</p>
+        <button type="button" id="stop-preview" class="btn secondary" data-i18n="preview.resume">Resume GPS</button>
+      </div>
+      <div id="nav-banner" class="nav-banner" hidden>
+        <p id="nav-kicker" class="nav-kicker" data-i18n="nav.kicker">Navigation</p>
+        <p id="nav-distance" class="nav-distance"></p>
+        <p id="nav-instruction" class="nav-instruction"></p>
+        <p id="nav-then" class="nav-then"></p>
+        <p id="nav-remaining" class="nav-remaining"></p>
+        <div class="nav-actions">
+          <button type="button" id="avoid-closed" class="btn secondary" data-i18n="avoid.closed">Close this stretch</button>
+          <button type="button" id="mute-voice" class="btn secondary" data-i18n="nav.mute">Mute voice</button>
+          <button type="button" id="end-nav" class="btn secondary" data-i18n="nav.end">End</button>
+        </div>
+      </div>
+      <div id="arrival" class="arrival" hidden></div>
+      <div id="announcer" class="sr-only" aria-live="assertive"></div>
+      <button type="button" id="recenter" class="map-btn" data-i18n="map.myLocation">My location</button>
+    </main>
+  </div>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
+  <script src="i18n.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
