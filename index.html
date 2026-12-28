@@ -2,7 +2,8 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+  <meta name="format-detection" content="telephone=no">
   <meta name="theme-color" content="#121411">
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-capable" content="yes">
@@ -25,6 +26,10 @@
 <body>
   <div id="app">
     <aside class="panel">
+      <button type="button" id="panel-toggle" class="panel-toggle" aria-expanded="false">
+        <span class="panel-grip" aria-hidden="true"></span>
+        <span id="panel-toggle-label">Expand panel</span>
+      </button>
       <header class="panel-head">
         <div class="lang-row">
           <p class="eyebrow" data-i18n="eyebrow">On arrival</p>
@@ -47,9 +52,7 @@
             <span data-i18n="start.label">Starting point</span>
             <input id="start-search" type="search" autocomplete="off" placeholder="Your location, or search a start address" data-i18n-placeholder="start.placeholder">
           </label>
-          <div class="form-actions">
-            <button type="button" id="use-gps-start" class="btn secondary" data-i18n="start.useGps">Use my location</button>
-          </div>
+          <button type="button" id="use-gps-start" class="btn secondary use-gps-active" data-i18n="start.useGps" hidden>Use my location</button>
         </div>
         <ul id="start-results" class="search-results"></ul>
         <div class="dest-field">

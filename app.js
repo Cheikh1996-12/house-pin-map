@@ -1139,13 +1139,15 @@ function startGps() {
       const ll = [state.gps.lat, state.gps.lng];
       if (!userMarker) {
         userMarker = L.circleMarker(ll, {
-          radius: 8,
+          className: "user-dot",
+          radius: state.nav.active ? 11 : 8,
           color: "#f4efe6",
           weight: 3,
           fillColor: "#6cb6ff",
           fillOpacity: 1,
         }).addTo(map);
         accuracyCircle = L.circle(ll, {
+          className: "user-accuracy",
           radius: state.gps.accuracy,
           interactive: false,
           color: "#6cb6ff",
@@ -1179,8 +1181,9 @@ function startGps() {
       if (state.destination && !state.nav.route && !state.nav.rerouting) {
         fetchRoute({ previewOnly: !state.nav.active });
       }
+      if (state.nav.active && startMarker) showStartMarker();
       if (state.nav.active && state.nav.follow) {
-        map.setView(ll, Math.max(map.getZoom(), state.settings.mode === "foot" ? 17 : 16), { animate: true });
+        map.setView(ll, Math.max(map.getZoom(), navZoom()), { animate: true });
       }
       refreshPositionUi();
     },
@@ -1275,6 +1278,7 @@ function photonLabel(props) {
 }
 
 function renderSearchResults(results) {
+  delete els.searchResults.dataset.stale;
   els.searchResults.replaceChildren();
   for (const result of results) {
     const item = document.createElement("li");
@@ -1306,40 +1310,363 @@ function localMatches(query) {
     }));
 }
 
+const geocodeCache = new Map();
+let photonDownUntil = 0;
+
+const ADDRESS_WORDS = {
+  st: "street", str: "street", ave: "avenue", av: "avenue", rd: "road", blvd: "boulevard",
+  dr: "drive", ln: "lane", ct: "court", pl: "place", pkwy: "parkway", hwy: "highway",
+  cir: "circle", ter: "terrace", sq: "square", n: "north", s: "south", e: "east", w: "west",
+  ne: "northeast", nw: "northwest", se: "southeast", sw: "southwest",
+};
+
+function cleanAddressQuery(query) {
+  return String(query || "")
+    .replace(/[\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) - 0x0660))
+    .replace(/[\u06F0-\u06F9]/g, (d) => String(d.charCodeAt(0) - 0x06F0))
+    .replace(/[\u064B-\u065F\u0640]/g, "")
+    .replace(/[،;]/g, ",")
+    .replace(/[\r\n]+/g, ", ")
+    .replace(/\s+/g, " ")
+    .replace(/\s*,\s*/g, ", ")
+    .replace(/^[\s,]+|[\s,]+$/g, "");
+}
+
+function stripUnit(query) {
+  return query
+    .replace(/[,\s]*\b(?:apt|apartment|unit|suite|ste|room|rm)\b\.?\s*#?\s*[\w-]*\d[\w-]*/gi, "")
+    .replace(/\s*#\s*[\w-]+/g, "")
+    .replace(/[,\s]*(?:شقة|شقه|طابق|الطابق)\s*(?:رقم\s*)?\d+/g, "")
+    .replace(/^[\s,]+|[\s,]+$/g, "")
+    .trim();
+}
+
+const US_STATES = {
+  al: "alabama", ak: "alaska", az: "arizona", ar: "arkansas", ca: "california", co: "colorado", ct: "connecticut",
+  de: "delaware", fl: "florida", ga: "georgia", hi: "hawaii", id: "idaho", il: "illinois", in: "indiana",
+  ia: "iowa", ks: "kansas", ky: "kentucky", la: "louisiana", me: "maine", md: "maryland", ma: "massachusetts",
+  mi: "michigan", mn: "minnesota", ms: "mississippi", mo: "missouri", mt: "montana", ne: "nebraska", nv: "nevada",
+  nh: "new hampshire", nj: "new jersey", nm: "new mexico", ny: "new york", nc: "north carolina", nd: "north dakota",
+  oh: "ohio", ok: "oklahoma", or: "oregon", pa: "pennsylvania", ri: "rhode island", sc: "south carolina",
+  sd: "south dakota", tn: "tennessee", tx: "texas", ut: "utah", vt: "vermont", va: "virginia", wa: "washington",
+  wv: "west virginia", wi: "wisconsin", wy: "wyoming", dc: "district of columbia",
+};
+const STATE_CODES = Object.fromEntries(Object.entries(US_STATES).map(([code, name]) => [name, code]));
+
+function placeTokens(text) {
+  const lower = String(text || "").toLowerCase();
+  const tokens = new Set(addressTokens(lower));
+  for (const raw of lower.split(/[^a-z]+/)) {
+    if (US_STATES[raw]) {
+      tokens.add(raw);
+      for (const word of US_STATES[raw].split(" ")) tokens.add(word);
+    }
+  }
+  for (const [name, code] of Object.entries(STATE_CODES)) {
+    if (lower.includes(name)) tokens.add(code);
+  }
+  return tokens;
+}
+
+function addressTokens(text) {
+  return String(text || "")
+    .toLowerCase()
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f\u064B-\u065F]/g, "")
+    .replace(/[أإآ]/g, "ا")
+    .replace(/ة/g, "ه")
+    .replace(/ى/g, "ي")
+    .split(/[^\p{L}\p{N}]+/u)
+    .filter(Boolean)
+    .map((word) => ADDRESS_WORDS[word] || word);
+}
+
+function parseCoordinates(query) {
+  const text = String(query || "");
+  const match = text.match(/@(-?\d{1,2}\.\d+),(-?\d{1,3}\.\d+)/)
+    || text.match(/[?&](?:q|query|ll)=(-?\d{1,2}\.\d+)(?:,|%2C)(-?\d{1,3}\.\d+)/i)
+    || text.match(/^\s*\(?\s*(-?\d{1,2}(?:\.\d+)?)\s*[, ]\s*(-?\d{1,3}(?:\.\d+)?)\s*\)?\s*$/);
+  if (!match) return null;
+  if (!match[1].includes(".") && !match[2].includes(".")) return null;
+  const lat = Number(match[1]);
+  const lng = Number(match[2]);
+  if (Math.abs(lat) > 90 || Math.abs(lng) > 180) return null;
+  const title = `${lat.toFixed(5)}, ${lng.toFixed(5)}`;
+  return { title, name: title, subtitle: t("search.coordinates"), lat, lng, source: "search" };
+}
+
+function searchAnchor() {
+  if (state.gps) return state.gps;
+  if (state.routeStart) return state.routeStart;
+  if (map.getZoom() >= 8) {
+    const center = map.getCenter();
+    return { lat: center.lat, lng: center.lng };
+  }
+  return null;
+}
+
+async function fetchJsonWithTimeout(url, { signal, timeout = 5000 } = {}) {
+  const controller = new AbortController();
+  const onAbort = () => controller.abort();
+  if (signal) {
+    if (signal.aborted) throw new DOMException("Aborted", "AbortError");
+    signal.addEventListener("abort", onAbort, { once: true });
+  }
+  const timer = setTimeout(() => controller.abort(), timeout);
+  try {
+    const response = await fetch(url, { signal: controller.signal });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    return await response.json();
+  } catch (error) {
+    if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+    throw new Error(error.message || "request failed");
+  } finally {
+    clearTimeout(timer);
+    if (signal) signal.removeEventListener("abort", onAbort);
+  }
+}
+
+async function photonSearch(query, anchor, signal) {
+  if (Date.now() < photonDownUntil) throw new Error("photon unavailable");
+  let url = `https://photon.komoot.io/api/?q=${encodeURIComponent(query)}&limit=8`;
+  if (anchor) url += `&lat=${anchor.lat}&lon=${anchor.lng}`;
+  let data;
+  try {
+    data = await fetchJsonWithTimeout(url, { signal, timeout: 4000 });
+  } catch (error) {
+    if (error.name !== "AbortError") photonDownUntil = Date.now() + 60000;
+    throw error;
+  }
+  return (data.features || []).map((feature) => {
+    const props = feature.properties || {};
+    const [lng, lat] = feature.geometry.coordinates;
+    const label = photonLabel(props);
+    return {
+      title: label.title,
+      subtitle: label.subtitle || t("search.address"),
+      name: label.title,
+      lat,
+      lng,
+      source: "search",
+      kind: props.housenumber ? "house" : (props.type === "street" || props.osm_key === "highway" ? "street" : "place"),
+      extra: props.postcode || "",
+    };
+  });
+}
+
+async function arcgisSearch(query, anchor, signal) {
+  const params = new URLSearchParams({
+    SingleLine: query,
+    f: "json",
+    maxLocations: "8",
+    outFields: "Addr_type,LongLabel,Place_addr,PlaceName",
+  });
+  if (anchor) params.set("location", `${anchor.lng},${anchor.lat}`);
+  if (currentLang === "ar") params.set("langCode", "ar");
+  const data = await fetchJsonWithTimeout(`https://geocode.arcgis.com/arcgis/rest/services/World/GeocodeServer/findAddressCandidates?${params}`, { signal });
+  if (data.error) throw new Error("arcgis failed");
+  return (data.candidates || []).filter((item) => item.score >= 70).map((item) => {
+    const attrs = item.attributes || {};
+    const type = attrs.Addr_type || "";
+    const full = attrs.LongLabel || item.address || "";
+    const parts = full.split(/,\s*/).filter(Boolean);
+    const title = attrs.PlaceName || parts[0] || item.address;
+    const rest = parts.filter((part) => part !== title).join(", ");
+    const kind = /PointAddress|StreetAddress|Subaddress/.test(type) ? "house"
+      : /StreetName|StreetInt/.test(type) ? "street"
+      : /POI/.test(type) ? "poi" : "place";
+    return {
+      title,
+      subtitle: rest || attrs.Place_addr || t("search.address"),
+      name: title,
+      lat: item.location?.y,
+      lng: item.location?.x,
+      source: "search",
+      kind,
+      confidence: item.score,
+    };
+  });
+}
+
+function nominatimSearch(query, anchor, signal) {
+  return enqueueReverse(async () => {
+    if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+    const wait = Math.max(0, 1100 - (Date.now() - lastReverseAt));
+    if (wait) await new Promise((resolve) => setTimeout(resolve, wait));
+    lastReverseAt = Date.now();
+    const params = new URLSearchParams({
+      q: query,
+      format: "jsonv2",
+      limit: "6",
+      addressdetails: "1",
+      "accept-language": currentLang === "ar" ? "ar,en" : "en",
+    });
+    if (anchor) params.set("viewbox", `${anchor.lng - 1},${anchor.lat + 1},${anchor.lng + 1},${anchor.lat - 1}`);
+    const data = await fetchJsonWithTimeout(`https://nominatim.openstreetmap.org/search?${params}`, { signal, timeout: 7000 });
+    return (Array.isArray(data) ? data : []).map((item) => {
+      const address = item.address || {};
+      const road = address.road || address.pedestrian || address.street || "";
+      const street = [address.house_number, road].filter(Boolean).join(" ");
+      const parts = String(item.display_name || "").split(/,\s*/);
+      const title = (item.name && !address.house_number ? item.name : street) || item.name || parts[0] || t("search.unnamed");
+      const city = address.city || address.town || address.village || address.suburb || address.county;
+      const subtitle = [item.name && item.name !== title ? item.name : (street && street !== title ? street : null), city, address.state, address.country]
+        .filter((part, index, list) => part && part !== title && list.indexOf(part) === index)
+        .join(", ");
+      return {
+        title,
+        subtitle: subtitle || parts.slice(1).join(", ") || t("search.address"),
+        name: title,
+        lat: Number(item.lat),
+        lng: Number(item.lon),
+        source: "search",
+        kind: address.house_number ? "house" : (item.category === "highway" ? "street" : "place"),
+        extra: item.display_name || "",
+      };
+    });
+  });
+}
+
+function rankPlaces(query, groups, anchor) {
+  const wanted = [...new Set(addressTokens(query))];
+  const houseNumber = (query.match(/(?:^|[\s,])(\d{1,5}[a-z]?)(?=[\s,]|$)/i) || [])[1]?.toLowerCase();
+  const looksLikeAddress = Boolean(houseNumber) || /\b(street|st|avenue|ave|road|rd|boulevard|blvd|drive|lane)\b|شارع|طريق|جادة|نهج|زنقة/i.test(query);
+  const segments = query.split(",").map((part) => part.trim()).filter(Boolean);
+  const qualifiers = segments.slice(1).map((part) => {
+    const code = part.toLowerCase().match(/^([a-z]{2})(?:\s|$)/)?.[1];
+    if (code && US_STATES[code]) return [code];
+    return addressTokens(part).filter((word) => !/^\d+$/.test(word));
+  }).filter((list) => list.length);
+  const scored = [];
+  for (const group of groups) {
+    group.items.forEach((item, index) => {
+      if (!Number.isFinite(item.lat) || !Number.isFinite(item.lng)) return;
+      const have = placeTokens(`${item.title} ${item.subtitle} ${item.extra || ""}`);
+      const hits = wanted.filter((word) => have.has(word) || [...have].some((other) => word.length >= 4 && other.startsWith(word))).length;
+      let score = group.weight - index * 3;
+      if (wanted.length) score += (hits / wanted.length) * 60;
+      for (const qualifier of qualifiers) {
+        if (!qualifier.some((word) => have.has(word))) score -= 60;
+      }
+      if (houseNumber && have.has(houseNumber)) score += 20;
+      if (looksLikeAddress && item.kind === "house") score += 10;
+      if (looksLikeAddress && item.kind === "street") score += 6;
+      if (looksLikeAddress && item.kind === "poi" && !houseNumber) score -= 12;
+      if (item.confidence) score += (item.confidence - 80) / 2;
+      if (anchor) {
+        const km = distanceMeters(anchor.lat, anchor.lng, item.lat, item.lng) / 1000;
+        score += Math.max(0, 12 - Math.log10(km + 1) * 4);
+      }
+      scored.push({ item, score });
+    });
+  }
+  scored.sort((a, b) => b.score - a.score);
+  const merged = [];
+  for (const { item } of scored) {
+    const duplicate = merged.some((other) => {
+      const gap = distanceMeters(other.lat, other.lng, item.lat, item.lng);
+      return gap < 40 || (gap < 1500 && other.title.toLowerCase() === item.title.toLowerCase());
+    });
+    if (!duplicate) merged.push(item);
+    if (merged.length >= 8) break;
+  }
+  return merged;
+}
+
+async function searchProviders(query, anchor, signal, onPartial) {
+  const groups = [];
+  let failures = 0;
+  const run = async (provider, weight) => {
+    try {
+      const items = await provider(query, anchor, signal);
+      groups.push({ items, weight });
+      if (onPartial && items.length && !signal?.aborted) onPartial(rankPlaces(query, groups, anchor));
+    } catch (error) {
+      if (error.name === "AbortError") throw error;
+      failures += 1;
+    }
+  };
+  await Promise.all([run(photonSearch, 30), run(arcgisSearch, 28)]);
+  return { groups, failed: failures === 2 };
+}
+
+function simplerQueries(query) {
+  const list = [];
+  const noPostal = query.replace(/[,\s]*\b\d{5}(?:-\d{4})?\s*$/, "").trim();
+  const noNumber = noPostal.replace(/^\d+[a-z]?\s+/i, "").trim();
+  const parts = noPostal.split(",").map((part) => part.trim()).filter(Boolean);
+  if (noPostal !== query) list.push(noPostal);
+  if (noNumber !== noPostal) list.push(noNumber);
+  if (parts.length > 1) list.push(parts.slice(1).join(", "));
+  return [...new Set(list)].filter((item) => item.length >= 3 && item !== query);
+}
+
+async function searchPlaces(rawQuery, { signal, explicit = false, onPartial } = {}) {
+  const cleaned = cleanAddressQuery(rawQuery);
+  const coords = parseCoordinates(cleaned);
+  if (coords) return [coords];
+  const query = stripUnit(cleaned) || cleaned;
+  const anchor = searchAnchor();
+  const cacheKey = `${currentLang}|${query.toLowerCase()}|${anchor ? `${anchor.lat.toFixed(1)},${anchor.lng.toFixed(1)}` : ""}`;
+  const cached = geocodeCache.get(cacheKey);
+  if (cached && (!explicit || cached.explicit)) return cached;
+
+  let { groups, failed } = await searchProviders(query, anchor, signal, onPartial);
+  let results = rankPlaces(query, groups, anchor);
+  const arabic = /[\u0600-\u06FF]/.test(query);
+
+  if ((!results.length && (explicit || failed)) || (explicit && arabic && groups.length < 2)) {
+    try {
+      const items = await nominatimSearch(query, anchor, signal);
+      groups.push({ items, weight: 26 });
+      results = rankPlaces(query, groups, anchor);
+      failed = false;
+    } catch (error) {
+      if (error.name === "AbortError") throw error;
+    }
+  }
+
+  if (!results.length && !failed) {
+    for (const simpler of simplerQueries(query).slice(0, explicit ? 3 : 1)) {
+      const retry = await searchProviders(simpler, anchor, signal);
+      results = rankPlaces(simpler, retry.groups, anchor).map((item) => ({
+        ...item,
+        subtitle: `${t("search.approximate")} · ${item.subtitle}`,
+      }));
+      if (results.length) break;
+    }
+  }
+
+  if (!results.length && failed) throw new Error("search failed");
+  if (geocodeCache.size > 80) geocodeCache.clear();
+  results.explicit = explicit;
+  if (results.length || explicit) geocodeCache.set(cacheKey, results);
+  return results;
+}
+
 async function runSearch(query) {
   const trimmed = query.trim();
+  if (searchAbort) searchAbort.abort();
   if (trimmed.length < 3) {
     renderSearchResults([]);
     setSearchStatus(t("search.minChars"));
     return;
   }
-  if (searchAbort) searchAbort.abort();
-  searchAbort = new AbortController();
+  const controller = new AbortController();
+  searchAbort = controller;
   setSearchStatus(t("search.searching"));
   const saved = localMatches(trimmed);
-  try {
-    let url = `https://photon.komoot.io/api/?q=${encodeURIComponent(trimmed)}&limit=6`;
-    if (state.gps) url += `&lat=${state.gps.lat}&lon=${state.gps.lng}`;
-    const response = await fetch(url, { signal: searchAbort.signal });
-    if (!response.ok) throw new Error("search failed");
-    const data = await response.json();
-    const remote = (data.features || []).map((feature) => {
-      const [lng, lat] = feature.geometry.coordinates;
-      const label = photonLabel(feature.properties || {});
-      return {
-        title: label.title,
-        subtitle: label.subtitle || t("search.address"),
-        name: label.title,
-        lat,
-        lng,
-        source: "search",
-      };
-    }).filter((item) => Number.isFinite(item.lat) && Number.isFinite(item.lng));
+  const show = (remote) => {
     const results = [...saved, ...remote];
     renderSearchResults(results);
     setSearchStatus(results.length ? t("search.found", { n: results.length }) : t("search.none"));
+  };
+  try {
+    const remote = await searchPlaces(trimmed, { signal: controller.signal, onPartial: show });
+    if (controller.signal.aborted) return;
+    show(remote);
   } catch (error) {
-    if (error.name === "AbortError") return;
+    if (error.name === "AbortError" || controller.signal.aborted) return;
     renderSearchResults(saved);
     setSearchStatus(saved.length ? t("search.unavailableSaved") : t("search.failed"));
   }
@@ -1377,6 +1704,8 @@ function setRouteStart(start, { refetch = true } = {}) {
     source: start.source || "search",
   };
   els.startSearch.value = startDisplayName(state.routeStart);
+  clearTimeout(startSearchTimer);
+  if (startSearchAbort) startSearchAbort.abort();
   els.startResults.replaceChildren();
   showStartMarker();
   if (refetch && state.destination) fetchRoute({ previewOnly: !state.nav.active });
@@ -1396,7 +1725,7 @@ function clearRouteLine() {
 
 function showStartMarker() {
   const origin = routeOrigin();
-  if (!origin || !state.destination) {
+  if (!origin || !state.destination || (state.nav.active && state.gps && origin.source === "gps")) {
     if (startMarker) {
       startMarker.remove();
       startMarker = null;
@@ -1478,6 +1807,10 @@ function selectDestination(dest, { start = false } = {}) {
     fillGpsAddress("start");
   }
   els.addressSearch.value = state.destination.name;
+  if (els.newAddress) els.newAddress.value = "";
+  clearTimeout(searchTimer);
+  if (searchAbort) searchAbort.abort();
+  if (document.body.classList.contains("panel-expanded")) setPanelExpanded(false);
   showStartMarker();
   showDestinationMarker();
   renderDestinationCard();
@@ -1604,16 +1937,19 @@ function buildRoute(trip) {
 function drawRoute(route) {
   clearRouteLine();
   routeCasing = L.polyline(route.coords, {
+    className: "route-casing",
     color: "#102033",
     weight: 10,
     opacity: 0.85,
     interactive: false,
   }).addTo(map);
   routeLine = L.polyline(route.coords, {
+    className: "route-line",
     color: "#7ec8ff",
     weight: 6,
     opacity: 1,
   }).addTo(map);
+  if (userMarker) userMarker.bringToFront();
   showStartMarker();
   showDestinationMarker();
   if (!state.nav.active) {
@@ -2255,6 +2591,25 @@ function renderNavBanner({ kicker, distance, instruction, thenText, remaining })
   els.navThen.hidden = !thenText;
   els.navRemaining.textContent = remaining || "";
   els.muteVoice.textContent = state.settings.voice ? t("nav.mute") : t("nav.unmute");
+  if (state.nav.active) {
+    const height = map.getContainer().clientHeight;
+    if (height && height !== map.getSize().y) map.invalidateSize();
+  }
+}
+
+function navZoom() {
+  return state.settings.mode === "foot" ? 18 : 17;
+}
+
+function setNavLayout(on) {
+  if (document.body.classList.contains("navigating") === on) return;
+  document.body.classList.toggle("navigating", on);
+  if (userMarker) {
+    userMarker.setRadius(on ? 11 : 8);
+    userMarker.bringToFront();
+  }
+  showStartMarker();
+  map.invalidateSize();
 }
 
 function updateNavigation() {
@@ -2262,7 +2617,7 @@ function updateNavigation() {
     if (!state.nav.arrived) els.navBanner.hidden = true;
     return;
   }
-  document.body.classList.add("navigating");
+  setNavLayout(true);
   if (!state.destination) {
     renderNavBanner({
       kicker: t("nav.kicker"),
@@ -2305,7 +2660,7 @@ function updateNavigation() {
   if (state.gps && (remaining < 22 || destDistance < 28)) {
     state.nav.arrived = true;
     state.nav.active = false;
-    document.body.classList.remove("navigating");
+    setNavLayout(false);
     renderNavBanner({
       kicker: t("nav.arrivedKicker"),
       distance: formatDistance(destDistance),
@@ -2389,7 +2744,9 @@ async function startNavigation() {
   state.nav.follow = true;
   state.nav.spokenKey = "";
   state.nav.spokenSoon = "";
-  document.body.classList.add("navigating");
+  setNavLayout(true);
+  updateNavigation();
+  map.invalidateSize();
   renderList();
   if (state.nav.rerouting) {
     await new Promise((resolve) => {
@@ -2407,12 +2764,13 @@ async function startNavigation() {
     updateNavigation();
     return;
   }
-  if (state.gps) {
-    map.setView([state.gps.lat, state.gps.lng], state.settings.mode === "foot" ? 17 : 16);
-  } else if (routeLine) {
-    map.fitBounds(routeLine.getBounds(), { padding: [48, 48], maxZoom: 16 });
-  }
   updateNavigation();
+  map.invalidateSize();
+  if (state.gps) {
+    map.setView([state.gps.lat, state.gps.lng], navZoom());
+  } else if (routeLine) {
+    map.fitBounds(routeLine.getBounds(), { padding: [48, 48], maxZoom: 17 });
+  }
   renderDestinationCard();
 }
 
@@ -2421,7 +2779,7 @@ function stopNavigation({ keepDestination = true } = {}) {
   state.nav.arrived = false;
   state.nav.follow = true;
   state.nav.offRouteSince = 0;
-  document.body.classList.remove("navigating");
+  setNavLayout(false);
   els.navBanner.hidden = true;
   if (window.speechSynthesis) window.speechSynthesis.cancel();
   if (!keepDestination) state.nav.route = null;
@@ -2477,24 +2835,18 @@ async function useGpsForStart() {
 
 async function runStartSearch(query) {
   const trimmed = query.trim();
+  if (startSearchAbort) startSearchAbort.abort();
   if (trimmed.length < 3 || trimmed === t("start.yourLocation")) {
     els.startResults.replaceChildren();
     return;
   }
-  if (startSearchAbort) startSearchAbort.abort();
-  startSearchAbort = new AbortController();
+  const controller = new AbortController();
+  startSearchAbort = controller;
   setSearchStatus(t("search.startSearching"));
-  try {
-    let url = `https://photon.komoot.io/api/?q=${encodeURIComponent(trimmed)}&limit=6`;
-    if (state.gps) url += `&lat=${state.gps.lat}&lon=${state.gps.lng}`;
-    const response = await fetch(url, { signal: startSearchAbort.signal });
-    if (!response.ok) throw new Error("search failed");
-    const data = await response.json();
-    const results = (data.features || []).map((feature) => {
-      const [lng, lat] = feature.geometry.coordinates;
-      const label = photonLabel(feature.properties || {});
-      return { title: label.title, subtitle: label.subtitle || t("search.address"), name: label.title, lat, lng, source: "search" };
-    }).filter((item) => Number.isFinite(item.lat) && Number.isFinite(item.lng));
+  const saved = localMatches(trimmed);
+  const show = (remote) => {
+    const results = [...saved, ...remote];
+    delete els.startResults.dataset.stale;
     els.startResults.replaceChildren();
     for (const result of results) {
       const item = document.createElement("li");
@@ -2510,25 +2862,52 @@ async function runStartSearch(query) {
       els.startResults.append(item);
     }
     setSearchStatus(results.length ? t("search.startFound", { n: results.length }) : t("search.startNone"));
+  };
+  try {
+    const remote = await searchPlaces(trimmed, { signal: controller.signal, onPartial: show });
+    if (controller.signal.aborted) return;
+    show(remote);
   } catch (error) {
-    if (error.name === "AbortError") return;
-    setSearchStatus(t("search.startFailed"));
+    if (error.name === "AbortError" || controller.signal.aborted) return;
+    if (saved.length) show([]);
+    else setSearchStatus(t("search.startFailed"));
   }
 }
 
 els.startSearch.addEventListener("input", () => {
   clearTimeout(startSearchTimer);
+  if (startSearchAbort) startSearchAbort.abort();
+  els.startResults.dataset.stale = "1";
   startSearchTimer = setTimeout(() => runStartSearch(els.startSearch.value), 320);
 });
 
 els.startSearch.addEventListener("keydown", (event) => {
   if (event.key !== "Enter") return;
   event.preventDefault();
-  const first = els.startResults.querySelector("button");
-  if (first) first.click();
-  else runStartSearch(els.startSearch.value);
+  clearTimeout(startSearchTimer);
+  submitSearchField(els.startSearch, els.startResults, (place) => {
+    setRouteStart(place);
+    setSearchStatus(t("search.startAddress", { address: state.routeStart.name }));
+  });
 });
 
+let pressingStartGps = false;
+
+function hideStartGpsButton() {
+  if (pressingStartGps) return;
+  if (document.activeElement === els.useGpsStart) return;
+  if (document.activeElement === els.startSearch) return;
+  els.useGpsStart.hidden = true;
+}
+
+els.startSearch.addEventListener("focus", () => { els.useGpsStart.hidden = false; });
+els.startSearch.addEventListener("blur", () => setTimeout(hideStartGpsButton, 150));
+els.useGpsStart.addEventListener("pointerdown", () => {
+  pressingStartGps = true;
+  setTimeout(() => { pressingStartGps = false; hideStartGpsButton(); }, 600);
+});
+els.useGpsStart.addEventListener("mousedown", (event) => event.preventDefault());
+els.useGpsStart.addEventListener("blur", () => setTimeout(hideStartGpsButton, 150));
 els.useGpsStart.addEventListener("click", () => useGpsForStart());
 
 async function useGpsForDest() {
@@ -2573,16 +2952,27 @@ async function lookupPlace(query, { includeSaved = false } = {}) {
     const saved = localMatches(trimmed)[0];
     if (saved) return saved;
   }
-  let url = `https://photon.komoot.io/api/?q=${encodeURIComponent(trimmed)}&limit=1`;
-  if (state.gps) url += `&lat=${state.gps.lat}&lon=${state.gps.lng}`;
-  const response = await fetch(url);
-  if (!response.ok) throw new Error("lookup failed");
-  const data = await response.json();
-  const feature = data.features && data.features[0];
-  if (!feature) return null;
-  const [lng, lat] = feature.geometry.coordinates;
-  const label = photonLabel(feature.properties || {});
-  return { title: label.title, name: label.title, lat, lng, source: "search" };
+  const results = await searchPlaces(trimmed, { explicit: true });
+  return results[0] || null;
+}
+
+async function submitSearchField(input, list, select) {
+  const first = list.dataset.stale ? null : list.querySelector("button");
+  if (first) {
+    first.click();
+    return;
+  }
+  const typed = input.value.trim();
+  if (typed.length < 3) return;
+  setSearchStatus(t("search.searching"));
+  try {
+    const found = await lookupPlace(typed, { includeSaved: true });
+    if (input.value.trim() !== typed) return;
+    if (found) select(found);
+    else setSearchStatus(t("search.none"));
+  } catch {
+    setSearchStatus(t("search.failed"));
+  }
 }
 
 async function resolveStartInput() {
@@ -2626,7 +3016,7 @@ async function goToNewAddress() {
       setSearchStatus(t("newAddr.none"));
       return;
     }
-    const start = await resolveStartInput();
+    const start = await resolveStartInput().catch(() => null);
     if (start) setRouteStart(start, { refetch: false });
     selectDestination(dest);
     els.newAddress.value = dest.name || typed;
@@ -2682,6 +3072,7 @@ function refreshLanguageUi() {
       step.instruction = localizeInstruction(step.instructionEn || step.instruction);
     }
   }
+  syncPanelToggle();
   renderList();
   renderStatus();
   renderAvoidList();
@@ -2706,15 +3097,17 @@ els.routeStart.addEventListener("click", () => startFromFields());
 
 els.addressSearch.addEventListener("input", () => {
   clearTimeout(searchTimer);
+  if (searchAbort) searchAbort.abort();
+  els.searchResults.dataset.stale = "1";
+  if (els.newAddress) els.newAddress.value = "";
   searchTimer = setTimeout(() => runSearch(els.addressSearch.value), 320);
 });
 
 els.addressSearch.addEventListener("keydown", (event) => {
   if (event.key !== "Enter") return;
   event.preventDefault();
-  const first = els.searchResults.querySelector("button");
-  if (first) first.click();
-  else runSearch(els.addressSearch.value);
+  clearTimeout(searchTimer);
+  submitSearchField(els.addressSearch, els.searchResults, (place) => selectDestination(place));
 });
 
 els.newAddress.addEventListener("keydown", (event) => {
@@ -2915,7 +3308,7 @@ els.recenter.addEventListener("click", () => {
     return;
   }
   if (state.nav.active) state.nav.follow = true;
-  map.setView([pos.lat, pos.lng], Math.max(map.getZoom(), 16));
+  map.setView([pos.lat, pos.lng], Math.max(map.getZoom(), state.nav.active ? navZoom() : 16));
 });
 
 els.exportBtn.addEventListener("click", exportPlaces);
@@ -2937,6 +3330,43 @@ map.on("click", (event) => {
   showFormMessage(t("form.spotSet"), "good");
 });
 
+const panelToggle = document.getElementById("panel-toggle");
+const panelToggleLabel = document.getElementById("panel-toggle-label");
+
+function syncPanelToggle() {
+  const expanded = document.body.classList.contains("panel-expanded");
+  panelToggle.setAttribute("aria-expanded", String(expanded));
+  panelToggleLabel.textContent = expanded ? t("panel.collapse") : t("panel.expand");
+}
+
+function setPanelExpanded(expanded) {
+  document.body.classList.toggle("panel-expanded", expanded);
+  syncPanelToggle();
+  map.invalidateSize();
+}
+
+panelToggle.addEventListener("click", () => setPanelExpanded(!document.body.classList.contains("panel-expanded")));
+
+function syncAppViewport() {
+  const viewport = window.visualViewport;
+  const root = document.documentElement.style;
+  if (viewport && Math.abs(viewport.scale - 1) < 0.01) {
+    root.setProperty("--app-height", `${Math.round(viewport.height)}px`);
+    root.setProperty("--app-top", `${Math.round(viewport.offsetTop)}px`);
+  } else {
+    root.removeProperty("--app-height");
+    root.removeProperty("--app-top");
+  }
+  map.invalidateSize();
+}
+
+if (window.visualViewport) {
+  window.visualViewport.addEventListener("resize", syncAppViewport);
+  window.visualViewport.addEventListener("scroll", syncAppViewport);
+}
+window.addEventListener("orientationchange", () => setTimeout(syncAppViewport, 250));
+syncAppViewport();
+
 window.addEventListener("resize", () => {
   map.invalidateSize();
   if (!routeLine || state.nav.active) return;
@@ -2948,6 +3378,7 @@ window.addEventListener("resize", () => {
 });
 
 applyStaticI18n();
+syncPanelToggle();
 load();
 els.defaultRadius.value = String(state.settings.defaultRadius);
 els.radiusReadout.textContent = `${state.settings.defaultRadius} ${t("unit.m")}`;
