@@ -335,6 +335,9 @@ let pittsburghAddressCache = null;
 let pittsburghAddressLoad = null;
 let pittsburghAddressProgress = { loading: false, county: "", loaded: 0 };
 let addressStoreReady = null;
+let searchIndex = null;
+let searchIndexReady = null;
+const searchResultCache = new Map();
 
 function normalizeAddress(value) {
   return String(value || "")
@@ -860,48 +863,185 @@ function addressSubtitle(item) {
   return [[place, "PA"].filter(Boolean).join(", "), county, item.zip].filter(Boolean).join(" · ");
 }
 
-async function searchPittsburghAddresses(query) {
-  const needle = normalizeAddress(query);
-  if (needle.length < 3) return [];
-  await ensureAddressStore();
-  const tokens = needle.split(" ").filter(Boolean);
-  const scored = [];
-  const seenStreets = new Set();
-  const consider = (item, kind) => {
-    const hay = kind === "street" ? item.streetKey : item.key;
-    if (!hay) return;
-    let score = 0;
-    if (hay === needle || item.key === needle) score = 100;
-    else if (hay.startsWith(needle) || normalizeAddress(item.address) === needle) score = 95;
-    else if (normalizeAddress(item.address).startsWith(needle)) score = 90;
-    else if (tokens.every((token) => hay.includes(token))) score = 70;
-    else return;
-    scored.push({ item, kind, score });
-  };
-  for (const county of METRO_COUNTIES) {
-    for await (const item of iterateShard(county)) {
-      consider(item, "house");
-      const streetId = `${item.county}|${item.streetKey}`;
-      if (item.streetKey && !seenStreets.has(streetId)) {
-        seenStreets.add(streetId);
-        consider(item, "street");
+function internValue(list, ids, value) {
+  const key = value || "";
+  if (ids.has(key)) return ids.get(key);
+  const id = list.length;
+  list.push(key);
+  ids.set(key, id);
+  return id;
+}
+
+async function buildSearchIndex() {
+  const streets = [];
+  const streetIds = new Map();
+  const places = [];
+  const placeIds = new Map();
+  const streetKey = [];
+  const streetPlace = [];
+  const streetCounty = [];
+  const streetLat = [];
+  const streetLng = [];
+  const streetPrefix = new Map();
+  const address = [];
+  const number = [];
+  const zip = [];
+  const lat = [];
+  const lng = [];
+  const streetOf = [];
+  const placeOf = [];
+  const countyOf = [];
+  const byNumber = new Map();
+
+  for (let countyIndex = 0; countyIndex < METRO_COUNTIES.length; countyIndex += 1) {
+    const county = METRO_COUNTIES[countyIndex];
+    for await (const row of iterateShard(county)) {
+      const streetName = row.street || row.address || "";
+      const streetIdName = `${county}|${row.municipality || ""}|${streetName}`;
+      let streetId = streetIds.get(streetIdName);
+      if (streetId == null) {
+        streetId = streets.length;
+        streets.push(streetName);
+        streetIds.set(streetIdName, streetId);
+        streetPlace.push(row.municipality || "");
+        streetCounty.push(county);
+        streetLat.push(row.lat);
+        streetLng.push(row.lng);
+        const key = normalizeAddress([streetName, row.municipality, county].filter(Boolean).join(" "));
+        streetKey.push(key);
+        const token = key.slice(0, 3);
+        if (!streetPrefix.has(token)) streetPrefix.set(token, []);
+        streetPrefix.get(token).push(streetId);
       }
-      if (scored.length > 40) {
-        scored.sort((a, b) => b.score - a.score || a.item.key.localeCompare(b.item.key));
-        scored.length = 16;
+      const id = address.length;
+      address.push(row.address || "");
+      number.push(row.number || "");
+      zip.push(row.zip || "");
+      lat.push(row.lat);
+      lng.push(row.lng);
+      streetOf.push(streetId);
+      placeOf.push(internValue(places, placeIds, row.municipality || ""));
+      countyOf.push(countyIndex);
+      if (row.number) {
+        if (!byNumber.has(row.number)) byNumber.set(row.number, []);
+        byNumber.get(row.number).push(id);
       }
     }
   }
-  scored.sort((a, b) => b.score - a.score || a.item.key.localeCompare(b.item.key));
-  return scored.slice(0, 8).map(({ item, kind }) => ({
-    title: kind === "street" ? (item.street || item.address) : item.address,
+
+  return {
+    streets,
+    places,
+    streetKey,
+    streetPlace,
+    streetCounty,
+    streetLat,
+    streetLng,
+    streetPrefix,
+    address,
+    number,
+    zip,
+    lat,
+    lng,
+    streetOf,
+    placeOf,
+    countyOf,
+    byNumber,
+  };
+}
+
+async function ensureSearchIndex() {
+  if (searchIndex) return searchIndex;
+  if (!searchIndexReady) {
+    searchIndexReady = (async () => {
+      await ensureAddressStore();
+      searchIndex = await buildSearchIndex();
+      console.log(`metro search index ready: ${searchIndex.address.length} rssMB ${memorySnapshot().rssMB}`);
+      return searchIndex;
+    })().catch((error) => {
+      searchIndexReady = null;
+      throw error;
+    });
+  }
+  return searchIndexReady;
+}
+
+function houseKey(index, id) {
+  return normalizeAddress([
+    index.address[id],
+    index.places[index.placeOf[id]],
+    METRO_COUNTIES[index.countyOf[id]],
+    index.zip[id],
+  ].filter(Boolean).join(" "));
+}
+
+function scoreHay(hay, needle, tokens, addressText) {
+  if (!hay) return 0;
+  if (hay === needle || normalizeAddress(addressText) === needle) return 100;
+  if (hay.startsWith(needle) || normalizeAddress(addressText) === needle) return 95;
+  if (normalizeAddress(addressText).startsWith(needle)) return 90;
+  if (tokens.every((token) => hay.includes(token))) return 70;
+  return 0;
+}
+
+async function searchPittsburghAddresses(query) {
+  const needle = normalizeAddress(query);
+  if (needle.length < 3) return [];
+  if (searchResultCache.has(needle)) return searchResultCache.get(needle);
+  const index = await ensureSearchIndex();
+  const tokens = needle.split(" ").filter(Boolean);
+  const scored = [];
+
+  if (/^\d/.test(needle)) {
+    const houseNumber = (needle.match(/^\d+/) || [""])[0];
+    for (const id of index.byNumber.get(houseNumber) || []) {
+      const score = scoreHay(houseKey(index, id), needle, tokens, index.address[id]);
+      if (!score) continue;
+      scored.push({
+        score,
+        kind: "house",
+        title: index.address[id],
+        municipality: index.places[index.placeOf[id]],
+        county: METRO_COUNTIES[index.countyOf[id]],
+        zip: index.zip[id],
+        lat: index.lat[id],
+        lng: index.lng[id],
+      });
+    }
+  } else {
+    const candidates = index.streetPrefix.get(needle.slice(0, 3)) || [];
+    for (const streetId of candidates) {
+      const score = scoreHay(index.streetKey[streetId], needle, tokens, index.streets[streetId]);
+      if (!score) continue;
+      scored.push({
+        score,
+        kind: "street",
+        title: index.streets[streetId],
+        municipality: index.streetPlace[streetId],
+        county: index.streetCounty[streetId],
+        zip: "",
+        lat: index.streetLat[streetId],
+        lng: index.streetLng[streetId],
+      });
+    }
+  }
+
+  scored.sort((a, b) => b.score - a.score || a.title.localeCompare(b.title));
+  const results = scored.slice(0, 8).map((item) => ({
+    title: item.title,
     subtitle: addressSubtitle(item),
-    name: kind === "street" ? (item.street || item.address) : item.address,
+    name: item.title,
     lat: item.lat,
     lng: item.lng,
     county: item.county,
-    kind,
+    kind: item.kind,
   }));
+  searchResultCache.set(needle, results);
+  if (searchResultCache.size > 60) {
+    const oldest = searchResultCache.keys().next().value;
+    searchResultCache.delete(oldest);
+  }
+  return results;
 }
 
 function memorySnapshot() {
@@ -1004,8 +1144,10 @@ const server = http.createServer((req, res) => {
 
 server.listen(port, "0.0.0.0", () => {
   console.log(`house-pin-map listening on ${port}`);
-  ensureAddressStore().catch((error) => {
-    console.log(`metro address store failed: ${error.message}`);
-  });
+  ensureAddressStore()
+    .then(() => ensureSearchIndex())
+    .catch((error) => {
+      console.log(`metro address store failed: ${error.message}`);
+    });
   pittsburghControlsAll().catch(() => {});
 });
