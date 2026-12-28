@@ -2656,6 +2656,16 @@ function updateNavigation() {
   const remaining = Math.max(0, total - proj.along);
   const destDistance = distanceMeters(guide.lat, guide.lng, state.destination.lat, state.destination.lng);
   const remainingSeconds = total > 0 ? route.duration * (remaining / total) : 0;
+  if (state.settings.mode !== "foot") {
+    const carAt = route.coords[Math.max(0, route.cum.findIndex((d) => d >= proj.along))];
+    if (!window.carMarker) window.carMarker = L.marker(carAt, { icon: L.divIcon({ html: '<span style="display:block;font-size:44px;line-height:48px;text-align:center">🚗</span>', className: "car-icon", iconSize: [48, 48], iconAnchor: [24, 24] }), zIndexOffset: 1000 }).addTo(map);
+    else window.carMarker.setLatLng(carAt).addTo(map);
+  }
+  if (state.settings.mode === "foot") {
+    const walkAt = route.coords[Math.max(0, route.cum.findIndex((d) => d >= proj.along))];
+    if (!window.walkMarker) window.walkMarker = L.marker(walkAt, { icon: L.divIcon({ html: '<span style="display:block;font-size:44px;line-height:48px;text-align:center">🚶</span>', className: "walk-icon", iconSize: [48, 48], iconAnchor: [24, 24] }), zIndexOffset: 1000 }).addTo(map);
+    else window.walkMarker.setLatLng(walkAt).addTo(map);
+  }
 
   if (state.gps && (remaining < 22 || destDistance < 28)) {
     state.nav.arrived = true;
