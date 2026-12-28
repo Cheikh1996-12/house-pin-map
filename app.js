@@ -3,7 +3,7 @@ const SNOOZE_MS = 2 * 60 * 1000;
 
 const state = {
   places: [],
-  settings: { defaultRadius: 50, voice: true, mode: "driving", avoidStreets: [], closures: [] },
+  settings: { defaultRadius: 50, voice: true, mode: "driving", provider: "valhalla", avoidStreets: [], closures: [] },
   gps: null,
   preview: null,
   editingId: null,
@@ -27,6 +27,16 @@ const state = {
     arrived: false,
     routeError: false,
     rerouteFromGps: false,
+    phase: "IDLE",
+    bannerClosed: false,
+    deviation: 0,
+    offRouteTimer: 0,
+  },
+  sim: {
+    active: false,
+    timer: 0,
+    along: 0,
+    offset: 0,
   },
 };
 
@@ -78,12 +88,26 @@ const els = {
   voiceToggle: document.getElementById("voice-toggle"),
   navBanner: document.getElementById("nav-banner"),
   navKicker: document.getElementById("nav-kicker"),
+  navPhase: document.getElementById("nav-phase"),
   navDistance: document.getElementById("nav-distance"),
   navInstruction: document.getElementById("nav-instruction"),
   navThen: document.getElementById("nav-then"),
   navRemaining: document.getElementById("nav-remaining"),
+  navEta: document.getElementById("nav-eta"),
+  navDeviation: document.getElementById("nav-deviation"),
   muteVoice: document.getElementById("mute-voice"),
   endNav: document.getElementById("end-nav"),
+  navZoomIn: document.getElementById("nav-zoom-in"),
+  navZoomOut: document.getElementById("nav-zoom-out"),
+  navRecenter: document.getElementById("nav-recenter"),
+  closeNavPart: document.getElementById("close-nav-part"),
+  navReopen: document.getElementById("nav-reopen"),
+  routeProvider: document.getElementById("route-provider"),
+  simToggle: document.getElementById("sim-toggle"),
+  simDeviate: document.getElementById("sim-deviate"),
+  simRejoin: document.getElementById("sim-rejoin"),
+  navSimDeviate: document.getElementById("nav-sim-deviate"),
+  navSimRejoin: document.getElementById("nav-sim-rejoin"),
   langSelect: document.getElementById("lang-select"),
   routeStart: document.getElementById("route-start"),
   avoidSearch: document.getElementById("avoid-search"),
@@ -572,6 +596,9 @@ function load() {
     if (Number.isFinite(radius)) state.settings.defaultRadius = clamp(radius, 15, 200);
     if (typeof data.settings?.voice === "boolean") state.settings.voice = data.settings.voice;
     if (data.settings?.mode === "foot" || data.settings?.mode === "driving") state.settings.mode = data.settings.mode;
+    if (data.settings?.provider === "valhalla" || data.settings?.provider === "osrm" || data.settings?.provider === "mock") {
+      state.settings.provider = data.settings.provider;
+    }
     if (Array.isArray(data.settings?.avoidStreets)) {
       state.settings.avoidStreets = data.settings.avoidStreets
         .map((street) => ({
@@ -1115,6 +1142,67 @@ function refreshPositionUi() {
 
 let gpsErrorKey = "";
 
+function applyGpsFix(fix) {
+  gpsErrorKey = "";
+  state.gps = {
+    lat: fix.lat,
+    lng: fix.lng,
+    accuracy: fix.accuracy,
+    heading: fix.heading,
+    speed: fix.speed,
+  };
+  const ll = [state.gps.lat, state.gps.lng];
+  if (!userMarker) {
+    userMarker = L.circleMarker(ll, {
+      className: "user-dot",
+      radius: state.nav.active ? 11 : 8,
+      color: "#f4efe6",
+      weight: 3,
+      fillColor: "#6cb6ff",
+      fillOpacity: 1,
+    }).addTo(map);
+    accuracyCircle = L.circle(ll, {
+      className: "user-accuracy",
+      radius: state.gps.accuracy,
+      interactive: false,
+      color: "#6cb6ff",
+      weight: 1,
+      fillOpacity: 0.08,
+    }).addTo(map);
+  } else {
+    userMarker.setLatLng(ll);
+    accuracyCircle.setLatLng(ll);
+    accuracyCircle.setRadius(state.gps.accuracy);
+  }
+  if (!didCenterOnGps && !state.preview && !state.nav.active) {
+    didCenterOnGps = true;
+    map.setView(ll, 16);
+  }
+  if ((!state.routeStart || state.routeStart.source === "gps") && !state.nav.active) {
+    const keptName = state.routeStart?.source === "gps" && state.routeStart.name && state.routeStart.name !== t("start.yourLocation")
+      ? state.routeStart.name
+      : "";
+    state.routeStart = {
+      lat: state.gps.lat,
+      lng: state.gps.lng,
+      name: keptName || t("start.yourLocation"),
+      source: "gps",
+    };
+    if (!els.startSearch.value || els.startSearch.value === t("start.yourLocation") || els.startSearch.value === keptName) {
+      els.startSearch.value = state.routeStart.name;
+    }
+    if (!keptName && !state.sim.active) fillGpsAddress("start");
+  }
+  if (state.destination && !state.nav.route && !state.nav.rerouting) {
+    fetchRoute({ previewOnly: !state.nav.active });
+  }
+  if (state.nav.active && startMarker) showStartMarker();
+  if (state.nav.active && state.nav.follow) {
+    map.setView(ll, Math.max(map.getZoom(), navZoom()), { animate: true });
+  }
+  refreshPositionUi();
+}
+
 function startGps() {
   if (!("geolocation" in navigator)) {
     gpsErrorKey = "gps.unsupported";
@@ -1128,64 +1216,14 @@ function startGps() {
   }
   navigator.geolocation.watchPosition(
     (position) => {
-      gpsErrorKey = "";
-      state.gps = {
+      if (state.sim.active) return;
+      applyGpsFix({
         lat: position.coords.latitude,
         lng: position.coords.longitude,
         accuracy: position.coords.accuracy,
         heading: position.coords.heading,
         speed: position.coords.speed,
-      };
-      const ll = [state.gps.lat, state.gps.lng];
-      if (!userMarker) {
-        userMarker = L.circleMarker(ll, {
-          className: "user-dot",
-          radius: state.nav.active ? 11 : 8,
-          color: "#f4efe6",
-          weight: 3,
-          fillColor: "#6cb6ff",
-          fillOpacity: 1,
-        }).addTo(map);
-        accuracyCircle = L.circle(ll, {
-          className: "user-accuracy",
-          radius: state.gps.accuracy,
-          interactive: false,
-          color: "#6cb6ff",
-          weight: 1,
-          fillOpacity: 0.08,
-        }).addTo(map);
-      } else {
-        userMarker.setLatLng(ll);
-        accuracyCircle.setLatLng(ll);
-        accuracyCircle.setRadius(state.gps.accuracy);
-      }
-      if (!didCenterOnGps && !state.preview && !state.nav.active) {
-        didCenterOnGps = true;
-        map.setView(ll, 16);
-      }
-      if ((!state.routeStart || state.routeStart.source === "gps") && !state.nav.active) {
-        const keptName = state.routeStart?.source === "gps" && state.routeStart.name && state.routeStart.name !== t("start.yourLocation")
-          ? state.routeStart.name
-          : "";
-        state.routeStart = {
-          lat: state.gps.lat,
-          lng: state.gps.lng,
-          name: keptName || t("start.yourLocation"),
-          source: "gps",
-        };
-        if (!els.startSearch.value || els.startSearch.value === t("start.yourLocation") || els.startSearch.value === keptName) {
-          els.startSearch.value = state.routeStart.name;
-        }
-        if (!keptName) fillGpsAddress("start");
-      }
-      if (state.destination && !state.nav.route && !state.nav.rerouting) {
-        fetchRoute({ previewOnly: !state.nav.active });
-      }
-      if (state.nav.active && startMarker) showStartMarker();
-      if (state.nav.active && state.nav.follow) {
-        map.setView(ll, Math.max(map.getZoom(), navZoom()), { animate: true });
-      }
-      refreshPositionUi();
+      });
     },
     (error) => {
       if (error.code === error.PERMISSION_DENIED) {
@@ -1263,6 +1301,18 @@ function speak(text) {
   utterance.rate = 1;
   window.speechSynthesis.speak(utterance);
 }
+
+const speechGuide = {
+  lastKey: "",
+  say(key, text) {
+    if (!text || !key || key === this.lastKey) return;
+    this.lastKey = key;
+    speak(text);
+  },
+  reset() {
+    this.lastKey = "";
+  },
+};
 
 function setSearchStatus(text) {
   els.searchStatus.textContent = text;
@@ -1904,6 +1954,142 @@ function decodePolyline(encoded, precision = 6) {
   return coordinates;
 }
 
+function bearingDegrees(lat1, lng1, lat2, lng2) {
+  const toRad = Math.PI / 180;
+  const y = Math.sin((lng2 - lng1) * toRad) * Math.cos(lat2 * toRad);
+  const x = Math.cos(lat1 * toRad) * Math.sin(lat2 * toRad) - Math.sin(lat1 * toRad) * Math.cos(lat2 * toRad) * Math.cos((lng2 - lng1) * toRad);
+  return (Math.atan2(y, x) * 180 / Math.PI + 360) % 360;
+}
+
+function pointAlongRoute(route, along) {
+  const total = route.cum[route.cum.length - 1] || 0;
+  const target = Math.max(0, Math.min(total, along));
+  for (let i = 0; i < route.coords.length - 1; i += 1) {
+    if (route.cum[i + 1] >= target) {
+      const span = route.cum[i + 1] - route.cum[i] || 1;
+      const t = (target - route.cum[i]) / span;
+      const a = route.coords[i];
+      const b = route.coords[i + 1];
+      return {
+        lat: a[0] + (b[0] - a[0]) * t,
+        lng: a[1] + (b[1] - a[1]) * t,
+        heading: bearingDegrees(a[0], a[1], b[0], b[1]),
+      };
+    }
+  }
+  const last = route.coords[route.coords.length - 1];
+  const prev = route.coords[Math.max(0, route.coords.length - 2)];
+  return { lat: last[0], lng: last[1], heading: bearingDegrees(prev[0], prev[1], last[0], last[1]) };
+}
+
+function offsetPoint(lat, lng, heading, meters) {
+  const rad = ((heading + 90) * Math.PI) / 180;
+  return {
+    lat: lat + (meters * Math.cos(rad)) / 110540,
+    lng: lng + (meters * Math.sin(rad)) / (111320 * Math.cos((lat * Math.PI) / 180)),
+  };
+}
+
+function routeFromCoords(coords, steps, distance, duration) {
+  const cum = cumulativeDistances(coords);
+  let lastAlong = 0;
+  const normalized = steps.map((step) => {
+    const proj = nearestOnRoute(step.lat, step.lng, coords, cum);
+    const along = Math.max(lastAlong, proj.along);
+    lastAlong = along;
+    const instructionEn = String(step.instruction || "Continue").replace(/\.$/, "");
+    return {
+      lat: step.lat,
+      lng: step.lng,
+      along,
+      type: step.type || "turn",
+      streetNames: step.streetNames || [],
+      instructionEn,
+      instruction: localizeInstruction(instructionEn),
+    };
+  });
+  return {
+    coords,
+    cum,
+    steps: normalized,
+    distance: distance || cum[cum.length - 1],
+    duration: duration || Math.max(60, (distance || cum[cum.length - 1]) / 12),
+  };
+}
+
+function osrmInstruction(step) {
+  const name = step.name || "";
+  const type = step.maneuver?.type || "";
+  const modifier = step.maneuver?.modifier || "";
+  if (type === "depart") return name ? `Drive on ${name}` : "Drive";
+  if (type === "arrive") return "Arrive at the destination";
+  if (type === "turn" && modifier) return name ? `Turn ${modifier} onto ${name}` : `Turn ${modifier}`;
+  if (name) return `Continue on ${name}`;
+  return "Continue";
+}
+
+async function fetchValhallaPlan(origin, destination, costing, excludePolygons) {
+  const payload = {
+    locations: [
+      { lat: origin.lat, lon: origin.lng },
+      { lat: destination.lat, lon: destination.lng },
+    ],
+    costing,
+    directions_options: { units: "kilometers" },
+  };
+  if (excludePolygons.length) payload.exclude_polygons = excludePolygons;
+  const response = await fetch("https://valhalla1.openstreetmap.de/route", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const data = await response.json();
+  if (!data.trip?.legs?.[0]?.shape) throw new Error(data.error || "no route");
+  return buildRoute(data.trip);
+}
+
+async function fetchOsrmPlan(origin, destination, costing) {
+  const profile = costing === "pedestrian" ? "foot" : "driving";
+  const url = `https://router.project-osrm.org/route/v1/${profile}/${origin.lng},${origin.lat};${destination.lng},${destination.lat}?overview=full&geometries=geojson&steps=true`;
+  const response = await fetch(url);
+  const data = await response.json();
+  if (data.code !== "Ok" || !data.routes?.[0]) throw new Error(data.message || "no route");
+  const route = data.routes[0];
+  const coords = route.geometry.coordinates.map(([lng, lat]) => [lat, lng]);
+  const steps = route.legs[0].steps.map((step) => {
+    const [lng, lat] = step.maneuver.location;
+    const type = step.maneuver.type === "depart" ? "depart" : step.maneuver.type === "arrive" ? "arrive" : "turn";
+    return { lat, lng, type, instruction: osrmInstruction(step), streetNames: step.name ? [step.name] : [] };
+  });
+  return routeFromCoords(coords, steps, route.distance, route.duration);
+}
+
+function buildMockPlan(origin, destination) {
+  const mid = {
+    lat: (origin.lat + destination.lat) / 2 + 0.002,
+    lng: (origin.lng + destination.lng) / 2 - 0.002,
+  };
+  const coords = [
+    [origin.lat, origin.lng],
+    [mid.lat, mid.lng],
+    [destination.lat, destination.lng],
+  ];
+  const distance = distanceMeters(origin.lat, origin.lng, mid.lat, mid.lng) + distanceMeters(mid.lat, mid.lng, destination.lat, destination.lng);
+  const steps = [
+    { lat: origin.lat, lng: origin.lng, type: "depart", instruction: "Drive southwest on West Park Avenue" },
+    { lat: mid.lat, lng: mid.lng, type: "turn", instruction: "Turn right onto Monongahela Avenue" },
+    { lat: destination.lat, lng: destination.lng, type: "arrive", instruction: "Arrive at the destination" },
+  ];
+  return routeFromCoords(coords, steps, distance, distance / 12);
+}
+
+async function requestRoutePlan(origin, destination, costing, excludePolygons) {
+  const provider = state.settings.provider || "valhalla";
+  if (provider === "osrm") return fetchOsrmPlan(origin, destination, costing);
+  if (provider === "mock") return buildMockPlan(origin, destination);
+  return fetchValhallaPlan(origin, destination, costing, excludePolygons);
+}
+
 function buildRoute(trip) {
   const leg = trip.legs[0];
   const coords = decodePolyline(leg.shape, 6);
@@ -2506,6 +2692,7 @@ async function fetchRoute({ previewOnly = true } = {}) {
   const requestId = state.nav.requestId + 1;
   state.nav.requestId = requestId;
   state.nav.rerouting = true;
+  if (state.nav.active) state.nav.phase = "RECALCULATING";
   renderDestinationCard();
   const costing = state.settings.mode === "foot" ? "pedestrian" : "auto";
   const originBlocked = state.settings.closures.some((closure) => pointHitsClosure(origin.lat, origin.lng, closure));
@@ -2516,26 +2703,15 @@ async function fetchRoute({ previewOnly = true } = {}) {
   try {
     const excludePolygons = closurePolygons();
     if (requestId !== state.nav.requestId) return false;
-    const payload = {
-      locations: [
-        { lat: routeFrom.lat, lon: routeFrom.lng },
-        { lat: state.destination.lat, lon: state.destination.lng },
-      ],
-      costing,
-      directions_options: { units: "kilometers" },
-    };
-    if (excludePolygons.length) payload.exclude_polygons = excludePolygons;
-    const response = await fetch("https://valhalla1.openstreetmap.de/route", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
-    const data = await response.json();
+    state.nav.route = await requestRoutePlan(routeFrom, state.destination, costing, excludePolygons);
     if (requestId !== state.nav.requestId) return false;
-    if (!data.trip?.legs?.[0]?.shape) throw new Error(data.error || "no route");
-    state.nav.route = buildRoute(data.trip);
     if (excludePolygons.length && routeUsesAvoidedStreet(state.nav.route)) {
       throw new Error("closed stretch still used");
+    }
+    if (state.sim.active && state.nav.route) {
+      state.sim.offset = 0;
+      const proj = nearestOnRoute(state.gps?.lat || routeFrom.lat, state.gps?.lng || routeFrom.lng, state.nav.route.coords, state.nav.route.cum);
+      state.sim.along = proj.along;
     }
     if (state.nav.rerouteFromGps && state.gps) {
       state.routeStart = {
@@ -2551,6 +2727,8 @@ async function fetchRoute({ previewOnly = true } = {}) {
     state.nav.spokenKey = "";
     state.nav.spokenSoon = "";
     state.nav.offRouteSince = 0;
+    if (state.nav.active) state.nav.phase = "DRIVING";
+    speechGuide.reset();
     drawRoute(state.nav.route);
     renderDestinationCard();
     if (!previewOnly) updateNavigation();
@@ -2582,15 +2760,29 @@ function nextManeuver(route, along) {
   return { step: route.steps[index], index };
 }
 
-function renderNavBanner({ kicker, distance, instruction, thenText, remaining }) {
-  els.navBanner.hidden = false;
+function formatEta(seconds) {
+  const when = new Date(Date.now() + Math.max(0, seconds) * 1000);
+  return when.toLocaleTimeString(currentLang === "ar" ? "ar" : "en", { hour: "2-digit", minute: "2-digit" });
+}
+
+function renderNavBanner({ kicker, distance, instruction, thenText, remaining, eta, deviation }) {
+  els.navBanner.hidden = state.nav.bannerClosed;
+  els.navReopen.hidden = !state.nav.active || !state.nav.bannerClosed;
   els.navKicker.textContent = kicker;
+  els.navPhase.textContent = state.nav.phase && state.nav.phase !== "IDLE" ? t(`nav.phase.${state.nav.phase}`) : "";
   els.navDistance.textContent = distance;
   els.navInstruction.textContent = instruction;
   els.navThen.textContent = thenText || "";
   els.navThen.hidden = !thenText;
   els.navRemaining.textContent = remaining || "";
+  els.navEta.textContent = eta || "";
+  els.navEta.hidden = !eta;
+  els.navDeviation.textContent = deviation || "";
+  els.navDeviation.hidden = !deviation;
   els.muteVoice.textContent = state.settings.voice ? t("nav.mute") : t("nav.unmute");
+  const simOn = state.sim.active;
+  els.navSimDeviate.hidden = !simOn;
+  els.navSimRejoin.hidden = !simOn;
   if (state.nav.active) {
     const height = map.getContainer().clientHeight;
     if (height && height !== map.getSize().y) map.invalidateSize();
@@ -2656,20 +2848,20 @@ function updateNavigation() {
   const remaining = Math.max(0, total - proj.along);
   const destDistance = distanceMeters(guide.lat, guide.lng, state.destination.lat, state.destination.lng);
   const remainingSeconds = total > 0 ? route.duration * (remaining / total) : 0;
-  if (state.settings.mode !== "foot") {
-    const carAt = route.coords[Math.max(0, route.cum.findIndex((d) => d >= proj.along))];
-    if (!window.carMarker) window.carMarker = L.marker(carAt, { icon: L.divIcon({ html: '<span style="display:block;font-size:44px;line-height:48px;text-align:center">🚗</span>', className: "car-icon", iconSize: [48, 48], iconAnchor: [24, 24] }), zIndexOffset: 1000 }).addTo(map);
-    else window.carMarker.setLatLng(carAt).addTo(map);
-  }
-  if (state.settings.mode === "foot") {
-    const walkAt = route.coords[Math.max(0, route.cum.findIndex((d) => d >= proj.along))];
-    if (!window.walkMarker) window.walkMarker = L.marker(walkAt, { icon: L.divIcon({ html: '<span style="display:block;font-size:44px;line-height:48px;text-align:center">🚶</span>', className: "walk-icon", iconSize: [48, 48], iconAnchor: [24, 24] }), zIndexOffset: 1000 }).addTo(map);
-    else window.walkMarker.setLatLng(walkAt).addTo(map);
-  }
+  const routePoint = pointAlongRoute(route, proj.along);
+  const heading = Number.isFinite(state.gps?.heading) ? state.gps.heading : routePoint.heading;
+  placeVehicle(guide.lat, guide.lng, heading);
+  state.nav.deviation = proj.distance;
+  const deviationText = proj.distance > 12
+    ? t("nav.deviation", { distance: formatDistance(proj.distance) })
+    : t("nav.onRoute", { distance: formatDistance(proj.distance) });
+  const etaText = state.gps ? t("nav.eta", { time: formatEta(remainingSeconds) }) : "";
 
   if (state.gps && (remaining < 22 || destDistance < 28)) {
     state.nav.arrived = true;
     state.nav.active = false;
+    state.nav.phase = "ARRIVED";
+    stopSimulation({ keepFix: true });
     setNavLayout(false);
     renderNavBanner({
       kicker: t("nav.arrivedKicker"),
@@ -2677,31 +2869,59 @@ function updateNavigation() {
       instruction: t("nav.arrived", { name: state.destination.name }),
       thenText: "",
       remaining: "",
+      deviation: deviationText,
     });
-    speak(t("nav.arrived", { name: state.destination.name }));
+    speechGuide.say("arrived", t("nav.arrived", { name: state.destination.name }));
     renderDestinationCard();
     return;
   }
 
-  const onRouteLimit = Math.max(state.settings.mode === "foot" ? 40 : 55, ((state.gps && state.gps.accuracy) || 0) * 1.8);
+  const onRouteLimit = Math.max(state.settings.mode === "foot" ? 35 : 45, ((state.gps && state.gps.accuracy) || 0) * 1.2);
   const joiningRoute = proj.along < 60 && proj.distance <= 140;
   if (state.gps && state.routeStart?.source === "gps" && proj.distance > onRouteLimit && !joiningRoute) {
     if (!state.nav.offRouteSince) state.nav.offRouteSince = Date.now();
+    const heldFor = Date.now() - state.nav.offRouteSince;
+    if (heldFor < 4000) {
+      state.nav.phase = "DRIVING";
+      renderNavBanner({
+        kicker: state.settings.mode === "foot" ? t("nav.walking") : t("nav.driving"),
+        distance: formatDistance(proj.distance),
+        instruction: t("nav.offRoute"),
+        thenText: "",
+        remaining: t("nav.left", { distance: formatDistance(remaining), duration: formatDuration(remainingSeconds), name: state.destination.name }),
+        eta: etaText,
+        deviation: deviationText,
+      });
+      return;
+    }
+    state.nav.phase = state.nav.rerouting ? "RECALCULATING" : "OFF_ROUTE";
     renderNavBanner({
       kicker: t("nav.offRoute"),
       distance: formatDistance(proj.distance),
-      instruction: t("nav.recalc"),
+      instruction: state.nav.rerouting ? t("nav.recalculating") : t("nav.recalc"),
       thenText: "",
       remaining: t("nav.left", { distance: formatDistance(remaining), duration: formatDuration(remainingSeconds), name: state.destination.name }),
+      eta: etaText,
+      deviation: deviationText,
     });
-    if (Date.now() - state.nav.offRouteSince > 6000 && !state.nav.rerouting) {
-      speak(t("nav.recalculating"));
-      state.nav.rerouteFromGps = true;
-      fetchRoute({ previewOnly: false });
+    if (!state.nav.rerouting && !state.nav.offRouteTimer) {
+      state.nav.offRouteTimer = setTimeout(() => {
+        state.nav.offRouteTimer = 0;
+        if (!state.nav.active || state.nav.rerouting) return;
+        state.nav.phase = "RECALCULATING";
+        speechGuide.say("recalculating", t("nav.recalculating"));
+        state.nav.rerouteFromGps = true;
+        fetchRoute({ previewOnly: false });
+      }, 800);
     }
     return;
   }
   state.nav.offRouteSince = 0;
+  if (state.nav.offRouteTimer) {
+    clearTimeout(state.nav.offRouteTimer);
+    state.nav.offRouteTimer = 0;
+  }
+  state.nav.phase = state.nav.rerouting ? "RECALCULATING" : "DRIVING";
 
   const upcoming = nextManeuver(route, proj.along);
   const toManeuver = Math.max(0, upcoming.step.along - proj.along);
@@ -2715,17 +2935,47 @@ function updateNavigation() {
     remaining: state.gps
       ? t("nav.left", { distance: formatDistance(remaining), duration: formatDuration(remainingSeconds), name: state.destination.name })
       : t("nav.liveNeedsGps"),
+    eta: etaText,
+    deviation: deviationText,
   });
 
   const key = `${upcoming.index}:${upcoming.step.instruction}`;
   const soonAt = state.settings.mode === "foot" ? 30 : 80;
   if (state.nav.spokenKey !== key) {
-    speak(toManeuver > soonAt ? `${t("nav.in", { distance: formatDistance(toManeuver) })}, ${upcoming.step.instruction}` : upcoming.step.instruction);
+    speechGuide.say(key, toManeuver > soonAt ? `${t("nav.in", { distance: formatDistance(toManeuver) })}, ${upcoming.step.instruction}` : upcoming.step.instruction);
     state.nav.spokenKey = key;
     state.nav.spokenSoon = toManeuver <= soonAt ? key : "";
   } else if (toManeuver <= soonAt && state.nav.spokenSoon !== key) {
-    speak(upcoming.step.instruction);
+    speechGuide.say(`${key}:soon`, upcoming.step.instruction);
     state.nav.spokenSoon = key;
+  }
+}
+
+function placeVehicle(lat, lng, heading) {
+  const foot = state.settings.mode === "foot";
+  const key = foot ? "walkMarker" : "carMarker";
+  const other = foot ? "carMarker" : "walkMarker";
+  if (window[other]) {
+    window[other].remove();
+    window[other] = null;
+  }
+  const glyph = foot ? "🚶" : "🚗";
+  const className = foot ? "walk-icon" : "car-icon";
+  const turn = Math.round(heading || 0);
+  if (!window[key]) {
+    window[key] = L.marker([lat, lng], {
+      icon: L.divIcon({
+        html: `<span class="vehicle-glyph" style="display:block;font-size:44px;line-height:48px;text-align:center;transform:rotate(${turn}deg)">${glyph}</span>`,
+        className,
+        iconSize: [48, 48],
+        iconAnchor: [24, 24],
+      }),
+      zIndexOffset: 1000,
+    }).addTo(map);
+  } else {
+    window[key].setLatLng([lat, lng]).addTo(map);
+    const el = window[key].getElement()?.querySelector(".vehicle-glyph");
+    if (el) el.style.transform = `rotate(${turn}deg)`;
   }
 }
 
@@ -2751,9 +3001,12 @@ async function startNavigation() {
   showStartMarker();
   state.nav.active = true;
   state.nav.arrived = false;
+  state.nav.phase = "DRIVING";
+  state.nav.bannerClosed = false;
   state.nav.follow = true;
   state.nav.spokenKey = "";
   state.nav.spokenSoon = "";
+  speechGuide.reset();
   setNavLayout(true);
   updateNavigation();
   map.invalidateSize();
@@ -2787,13 +3040,87 @@ async function startNavigation() {
 function stopNavigation({ keepDestination = true } = {}) {
   state.nav.active = false;
   state.nav.arrived = false;
+  state.nav.phase = "IDLE";
+  state.nav.bannerClosed = false;
   state.nav.follow = true;
   state.nav.offRouteSince = 0;
+  if (state.nav.offRouteTimer) {
+    clearTimeout(state.nav.offRouteTimer);
+    state.nav.offRouteTimer = 0;
+  }
+  stopSimulation();
   setNavLayout(false);
   els.navBanner.hidden = true;
+  els.navReopen.hidden = true;
+  speechGuide.reset();
   if (window.speechSynthesis) window.speechSynthesis.cancel();
   if (!keepDestination) state.nav.route = null;
   renderDestinationCard();
+}
+
+function syncSimButtons() {
+  els.simToggle.textContent = state.sim.active ? t("sim.stop") : t("sim.start");
+  els.simDeviate.hidden = !state.sim.active;
+  els.simRejoin.hidden = !state.sim.active;
+}
+
+function stopSimulation({ keepFix = false } = {}) {
+  if (state.sim.timer) {
+    clearInterval(state.sim.timer);
+    state.sim.timer = 0;
+  }
+  state.sim.active = false;
+  state.sim.offset = 0;
+  if (!keepFix) syncSimButtons();
+  else syncSimButtons();
+}
+
+function tickSimulation() {
+  const route = state.nav.route;
+  if (!state.sim.active || !route) return;
+  const speed = state.settings.mode === "foot" ? 6 : 16;
+  state.sim.along = Math.min(route.cum[route.cum.length - 1] || 0, state.sim.along + speed * 0.5);
+  const point = pointAlongRoute(route, state.sim.along);
+  const placed = state.sim.offset ? offsetPoint(point.lat, point.lng, point.heading, state.sim.offset) : point;
+  applyGpsFix({
+    lat: placed.lat,
+    lng: placed.lng,
+    accuracy: 6,
+    heading: point.heading,
+    speed,
+  });
+}
+
+async function startSimulation() {
+  if (!state.destination) {
+    setSearchStatus(t("sim.needRoute"));
+    return;
+  }
+  if (!state.nav.route) {
+    const ok = await fetchRoute({ previewOnly: true });
+    if (!ok || !state.nav.route) {
+      setSearchStatus(t("sim.needRoute"));
+      return;
+    }
+  }
+  if (!state.nav.active) await startNavigation();
+  const origin = state.gps || state.routeStart || state.nav.route.coords[0];
+  const startLat = Array.isArray(origin) ? origin[0] : origin.lat;
+  const startLng = Array.isArray(origin) ? origin[1] : origin.lng;
+  const proj = nearestOnRoute(startLat, startLng, state.nav.route.coords, state.nav.route.cum);
+  state.sim.active = true;
+  state.sim.offset = 0;
+  state.sim.along = proj.along;
+  state.routeStart = {
+    lat: startLat,
+    lng: startLng,
+    name: state.routeStart?.name || t("start.yourLocation"),
+    source: "gps",
+  };
+  syncSimButtons();
+  tickSimulation();
+  if (state.sim.timer) clearInterval(state.sim.timer);
+  state.sim.timer = setInterval(tickSimulation, 500);
 }
 
 function syncModeButtons() {
@@ -3191,6 +3518,37 @@ els.muteVoice.addEventListener("click", () => {
 
 els.endNav.addEventListener("click", () => stopNavigation());
 
+els.navZoomIn.addEventListener("click", () => map.zoomIn());
+els.navZoomOut.addEventListener("click", () => map.zoomOut());
+els.navRecenter.addEventListener("click", () => els.recenter.click());
+els.closeNavPart.addEventListener("click", () => {
+  state.nav.bannerClosed = true;
+  els.navBanner.hidden = true;
+  els.navReopen.hidden = false;
+});
+els.navReopen.addEventListener("click", () => {
+  state.nav.bannerClosed = false;
+  els.navReopen.hidden = true;
+  updateNavigation();
+});
+
+els.routeProvider.value = state.settings.provider;
+els.routeProvider.addEventListener("change", () => {
+  const value = els.routeProvider.value;
+  state.settings.provider = value === "osrm" || value === "mock" ? value : "valhalla";
+  persist();
+  if (state.destination && routeOrigin()) fetchRoute({ previewOnly: !state.nav.active });
+});
+
+els.simToggle.addEventListener("click", () => {
+  if (state.sim.active) stopSimulation();
+  else startSimulation();
+});
+els.simDeviate.addEventListener("click", () => { state.sim.offset = 80; });
+els.simRejoin.addEventListener("click", () => { state.sim.offset = 0; });
+els.navSimDeviate.addEventListener("click", () => { state.sim.offset = 80; });
+els.navSimRejoin.addEventListener("click", () => { state.sim.offset = 0; });
+
 map.on("dragstart", () => {
   if (state.nav.active) state.nav.follow = false;
 });
@@ -3393,6 +3751,8 @@ load();
 els.defaultRadius.value = String(state.settings.defaultRadius);
 els.radiusReadout.textContent = `${state.settings.defaultRadius} ${t("unit.m")}`;
 els.voiceToggle.checked = state.settings.voice;
+els.routeProvider.value = state.settings.provider;
+syncSimButtons();
 syncModeButtons();
 renderAvoidList();
 drawClosures();

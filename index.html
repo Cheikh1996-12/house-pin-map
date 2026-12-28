@@ -104,6 +104,19 @@
           <input id="voice-toggle" type="checkbox" checked>
           <span data-i18n="voice.speak">Speak turn-by-turn directions</span>
         </label>
+        <label class="provider-row">
+          <span data-i18n="route.provider">Routing service</span>
+          <select id="route-provider" aria-label="Routing service" data-i18n-aria="route.provider">
+            <option value="valhalla">Valhalla</option>
+            <option value="osrm">OSRM</option>
+            <option value="mock" data-i18n="route.mock">Mock</option>
+          </select>
+        </label>
+        <div class="sim-row">
+          <button type="button" id="sim-toggle" class="btn secondary" data-i18n="sim.start">Simulate GPS</button>
+          <button type="button" id="sim-deviate" class="btn secondary" data-i18n="sim.deviate" hidden>Leave the route</button>
+          <button type="button" id="sim-rejoin" class="btn secondary" data-i18n="sim.rejoin" hidden>Return to the route</button>
+        </div>
       </section>
 
       <section class="status-card" aria-live="polite">
@@ -196,16 +209,28 @@
       </div>
       <div id="nav-banner" class="nav-banner" hidden>
         <p id="nav-kicker" class="nav-kicker" data-i18n="nav.kicker">Navigation</p>
+        <p id="nav-phase" class="nav-phase"></p>
         <p id="nav-distance" class="nav-distance"></p>
         <p id="nav-instruction" class="nav-instruction"></p>
         <p id="nav-then" class="nav-then"></p>
         <p id="nav-remaining" class="nav-remaining"></p>
+        <p id="nav-eta" class="nav-eta"></p>
+        <p id="nav-deviation" class="nav-deviation"></p>
         <div class="nav-actions">
+          <button type="button" id="nav-zoom-in" class="btn secondary" data-i18n="nav.zoomIn">Zoom in</button>
+          <button type="button" id="nav-zoom-out" class="btn secondary" data-i18n="nav.zoomOut">Zoom out</button>
+          <button type="button" id="nav-recenter" class="btn secondary" data-i18n="map.myLocation">My location</button>
           <button type="button" id="avoid-closed" class="btn secondary" data-i18n="avoid.closed">Close this stretch</button>
           <button type="button" id="mute-voice" class="btn secondary" data-i18n="nav.mute">Mute voice</button>
+          <button type="button" id="close-nav-part" class="btn secondary" data-i18n="nav.closePart">Close current section</button>
           <button type="button" id="end-nav" class="btn secondary" data-i18n="nav.end">End</button>
         </div>
+        <div class="nav-sim-actions">
+          <button type="button" id="nav-sim-deviate" class="btn secondary" data-i18n="sim.deviate">Leave the route</button>
+          <button type="button" id="nav-sim-rejoin" class="btn secondary" data-i18n="sim.rejoin">Return to the route</button>
+        </div>
       </div>
+      <button type="button" id="nav-reopen" class="nav-reopen" hidden data-i18n="nav.showPart">Show directions</button>
       <div id="arrival" class="arrival" hidden></div>
       <div id="announcer" class="sr-only" aria-live="assertive"></div>
       <button type="button" id="recenter" class="map-btn" data-i18n="map.myLocation">My location</button>
