@@ -203,11 +203,16 @@
 
     <main class="map-wrap">
       <div id="map" role="application" aria-label="Map of saved houses" data-i18n-aria="map.label"></div>
+      <div id="route-loading" class="route-loading" hidden aria-live="polite">
+        <span class="route-spinner" aria-hidden="true"></span>
+        <span id="route-loading-text" data-i18n="route.loading">Loading route…</span>
+      </div>
       <div id="preview-banner" class="preview-banner" hidden>
         <p data-i18n="preview.text">Previewing a saved spot. Detection is using that position instead of GPS.</p>
         <button type="button" id="stop-preview" class="btn secondary" data-i18n="preview.resume">Resume GPS</button>
       </div>
       <div id="nav-banner" class="nav-banner" hidden>
+        <div id="nav-turn-sign" class="nav-turn-sign" hidden></div>
         <p id="nav-kicker" class="nav-kicker" data-i18n="nav.kicker">Navigation</p>
         <p id="nav-phase" class="nav-phase"></p>
         <p id="nav-distance" class="nav-distance"></p>
@@ -216,16 +221,20 @@
         <p id="nav-remaining" class="nav-remaining"></p>
         <p id="nav-eta" class="nav-eta"></p>
         <p id="nav-deviation" class="nav-deviation"></p>
+        <p id="nav-countdown" class="nav-countdown" hidden></p>
         <div class="nav-actions">
-          <button type="button" id="nav-zoom-in" class="btn secondary" data-i18n="nav.zoomIn">Zoom in</button>
-          <button type="button" id="nav-zoom-out" class="btn secondary" data-i18n="nav.zoomOut">Zoom out</button>
-          <button type="button" id="nav-recenter" class="btn secondary" data-i18n="map.myLocation">My location</button>
-          <button type="button" id="avoid-closed" class="btn secondary" data-i18n="avoid.closed">Close this stretch</button>
-          <button type="button" id="mute-voice" class="btn secondary" data-i18n="nav.mute">Mute voice</button>
-          <button type="button" id="close-nav-part" class="btn secondary" data-i18n="nav.closePart">Close current section</button>
-          <button type="button" id="end-nav" class="btn secondary" data-i18n="nav.end">End</button>
+          <div class="nav-action-group">
+            <p class="nav-action-label" data-i18n="nav.groupRoute">Route</p>
+            <button type="button" id="avoid-closed" class="btn secondary" data-i18n="avoid.closed">Mark stretch closed</button>
+          </div>
+          <div class="nav-action-group">
+            <p class="nav-action-label" data-i18n="nav.groupTrip">Trip</p>
+            <button type="button" id="close-nav-part" class="btn secondary" data-i18n="nav.closePart">Hide directions</button>
+            <button type="button" id="end-nav" class="btn secondary" data-i18n="nav.end">End</button>
+          </div>
         </div>
         <div class="nav-sim-actions">
+          <p class="nav-action-label" data-i18n="nav.groupSim">Simulation test</p>
           <button type="button" id="nav-sim-deviate" class="btn secondary" data-i18n="sim.deviate">Leave the route</button>
           <button type="button" id="nav-sim-rejoin" class="btn secondary" data-i18n="sim.rejoin">Return to the route</button>
         </div>
@@ -233,6 +242,9 @@
       <button type="button" id="nav-reopen" class="nav-reopen" hidden data-i18n="nav.showPart">Show directions</button>
       <div id="arrival" class="arrival" hidden></div>
       <div id="announcer" class="sr-only" aria-live="assertive"></div>
+      <button type="button" id="mute-voice" class="map-btn voice-btn" hidden aria-label="Mute voice" data-i18n-aria="nav.mute">
+        <span id="mute-voice-icon" aria-hidden="true">🔊</span>
+      </button>
       <button type="button" id="recenter" class="map-btn" data-i18n="map.myLocation">My location</button>
     </main>
   </div>
