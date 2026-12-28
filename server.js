@@ -3,6 +3,7 @@ const fs = require("fs");
 const path = require("path");
 const zlib = require("zlib");
 const readline = require("readline");
+const { pipeline } = require("stream/promises");
 
 const root = __dirname;
 const port = Number(process.env.PORT) || 8765;
@@ -31,7 +32,10 @@ const METRO_CONTROL_COUNTIES = [
   "Lawrence",
   "Armstrong",
 ];
-const CONTROL_CACHE = path.join(root, ".cache", "metro-controls-v3.json");
+const CONTROL_CACHE = [
+  path.join(root, ".cache", "metro-controls-v3.json"),
+  path.join(root, "data", "metro-controls-v3.json"),
+].find((file) => fs.existsSync(file)) || path.join(root, ".cache", "metro-controls-v3.json");
 
 function readBox(url) {
   const south = Number(url.searchParams.get("south"));
@@ -41,8 +45,25 @@ function readBox(url) {
   if (![south, west, north, east].every(Number.isFinite)) return null;
   if (south < METRO_CONTROL_BOX.south || north > METRO_CONTROL_BOX.north || west < METRO_CONTROL_BOX.west || east > METRO_CONTROL_BOX.east) return null;
   if (north <= south || east <= west) return null;
-  if (north - south > 0.45 || east - west > 0.55) return null;
   return { south, west, north, east };
+}
+
+function readAddressBox(url) {
+  const south = Number(url.searchParams.get("south"));
+  const west = Number(url.searchParams.get("west"));
+  const north = Number(url.searchParams.get("north"));
+  const east = Number(url.searchParams.get("east"));
+  if (![south, west, north, east].every(Number.isFinite)) return null;
+  if (north <= south || east <= west) return null;
+  const box = {
+    south: Math.max(south, METRO_CONTROL_BOX.south),
+    west: Math.max(west, METRO_CONTROL_BOX.west),
+    north: Math.min(north, METRO_CONTROL_BOX.north),
+    east: Math.min(east, METRO_CONTROL_BOX.east),
+  };
+  if (box.north <= box.south || box.east <= box.west) return null;
+  if (box.north - box.south > 0.45 || box.east - box.west > 0.55) return null;
+  return box;
 }
 
 async function queryWprdc(sql) {
@@ -302,11 +323,18 @@ async function pittsburghControlsFromCity(box) {
 }
 
 const ADDRESS_CACHE = path.join(root, ".cache", "metro-addresses-v2.ndjson");
+const ADDRESS_ARCHIVE = [
+  path.join(root, ".cache", "metro-addresses-v2.ndjson.gz"),
+  path.join(root, "data", "metro-addresses-v2.ndjson.gz"),
+].find((file) => fs.existsSync(file)) || path.join(root, "data", "metro-addresses-v2.ndjson.gz");
+const ADDRESS_SHARD_DIR = path.join(root, ".cache", "address-shards");
+const ADDRESS_INDEX = path.join(ADDRESS_SHARD_DIR, "index.json");
 const METRO_COUNTIES = ["Allegheny", "Westmoreland", "Beaver", "Butler", "Washington", "Fayette", "Lawrence", "Armstrong"];
 
 let pittsburghAddressCache = null;
 let pittsburghAddressLoad = null;
 let pittsburghAddressProgress = { loading: false, county: "", loaded: 0 };
+let addressStoreReady = null;
 
 function normalizeAddress(value) {
   return String(value || "")
@@ -593,13 +621,49 @@ function summarize(addresses, byCounty) {
   };
 }
 
-async function readAddressCache() {
-  if (!fs.existsSync(ADDRESS_CACHE)) return null;
-  const addresses = [];
-  const byCounty = {};
-  const input = fs.createReadStream(ADDRESS_CACHE);
+function addressSourceFile() {
+  if (fs.existsSync(ADDRESS_CACHE)) return ADDRESS_CACHE;
+  return null;
+}
+
+async function ensureAddressArchiveUnpacked() {
+  if (fs.existsSync(ADDRESS_CACHE)) return ADDRESS_CACHE;
+  if (!fs.existsSync(ADDRESS_ARCHIVE)) return null;
+  fs.mkdirSync(path.dirname(ADDRESS_CACHE), { recursive: true });
+  const temp = `${ADDRESS_CACHE}.tmp`;
+  await pipeline(
+    fs.createReadStream(ADDRESS_ARCHIVE),
+    zlib.createGunzip(),
+    fs.createWriteStream(temp),
+  );
+  fs.renameSync(temp, ADDRESS_CACHE);
+  return ADDRESS_CACHE;
+}
+
+function readAddressIndex() {
+  if (!fs.existsSync(ADDRESS_INDEX)) return null;
+  try {
+    const index = JSON.parse(fs.readFileSync(ADDRESS_INDEX, "utf8"));
+    if (index?.version === 2 && index.loaded > 0) return index;
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+async function buildAddressShards(source) {
+  fs.mkdirSync(ADDRESS_SHARD_DIR, { recursive: true });
+  const writers = {};
+  const bounds = {};
+  const counts = {};
+  for (const county of METRO_COUNTIES) {
+    writers[county] = fs.createWriteStream(path.join(ADDRESS_SHARD_DIR, `${county}.ndjson`));
+    counts[county] = 0;
+  }
+  const input = fs.createReadStream(source);
   const lines = readline.createInterface({ input, crlfDelay: Infinity });
   let header = null;
+  let loaded = 0;
   for await (const line of lines) {
     if (!line) continue;
     const row = JSON.parse(line);
@@ -607,20 +671,103 @@ async function readAddressCache() {
       header = row;
       continue;
     }
-    row.key = normalizeAddress([row.address, row.municipality, row.aliases, row.county, row.zip].filter(Boolean).join(" "));
-    row.streetKey = normalizeAddress([row.street || row.address, row.municipality, row.aliases, row.county].filter(Boolean).join(" "));
-    addresses.push(row);
+    const county = row.county;
+    if (!writers[county] || !Number.isFinite(row.lat) || !Number.isFinite(row.lng)) continue;
+    writers[county].write(`${line}\n`);
+    counts[county] += 1;
+    loaded += 1;
+    const box = bounds[county] || { south: row.lat, west: row.lng, north: row.lat, east: row.lng };
+    box.south = Math.min(box.south, row.lat);
+    box.west = Math.min(box.west, row.lng);
+    box.north = Math.max(box.north, row.lat);
+    box.east = Math.max(box.east, row.lng);
+    bounds[county] = box;
   }
-  if (!header || header.version !== 2 || !addresses.length) return null;
-  for (const county of METRO_COUNTIES) byCounty[county] = header.byCounty?.[county] || { loaded: 0, official: 0 };
-  const indexed = indexAddresses(addresses);
-  return {
-    addresses,
-    streets: indexed.streets,
-    byNumber: indexed.byNumber,
-    streetsLoaded: indexed.streets.length,
-    ...summarize(addresses, byCounty),
+  await Promise.all(Object.values(writers).map((writer) => new Promise((resolve, reject) => {
+    writer.end(() => resolve());
+    writer.on("error", reject);
+  })));
+  const byCounty = {};
+  for (const county of METRO_COUNTIES) {
+    byCounty[county] = {
+      ...(header?.byCounty?.[county] || { official: 0 }),
+      loaded: counts[county],
+    };
+  }
+  const official = METRO_COUNTIES.reduce((sum, county) => sum + (byCounty[county]?.official || 0), 0);
+  const index = {
+    version: 2,
+    loaded,
+    official,
+    coverage: official ? Math.round((loaded / official) * 1000) / 10 : 0,
+    byCounty,
+    bounds,
   };
+  fs.writeFileSync(ADDRESS_INDEX, JSON.stringify(index));
+  return index;
+}
+
+async function ensureAddressStore() {
+  if (addressStoreReady) return addressStoreReady;
+  addressStoreReady = (async () => {
+    const existing = readAddressIndex();
+    if (existing) return existing;
+    pittsburghAddressProgress = { loading: true, county: "cache", loaded: 0, base: 0 };
+    const source = await ensureAddressArchiveUnpacked();
+    if (!source) throw new Error("address archive missing");
+    const index = await buildAddressShards(source);
+    pittsburghAddressProgress = { loading: false, county: "", loaded: index.loaded, base: index.loaded };
+    console.log(`metro address shards ready: ${index.loaded}`);
+    return index;
+  })().catch((error) => {
+    addressStoreReady = null;
+    pittsburghAddressProgress.loading = false;
+    throw error;
+  });
+  return addressStoreReady;
+}
+
+async function* iterateShard(county) {
+  const file = path.join(ADDRESS_SHARD_DIR, `${county}.ndjson`);
+  if (!fs.existsSync(file)) return;
+  const input = fs.createReadStream(file);
+  const lines = readline.createInterface({ input, crlfDelay: Infinity });
+  for await (const line of lines) {
+    if (!line) continue;
+    const row = JSON.parse(line);
+    row.key = row.key || normalizeAddress([row.address, row.municipality, row.aliases, row.county, row.zip].filter(Boolean).join(" "));
+    row.streetKey = row.streetKey || normalizeAddress([row.street || row.address, row.municipality, row.aliases, row.county].filter(Boolean).join(" "));
+    yield row;
+  }
+}
+
+function boxesOverlap(a, b) {
+  return a.south <= b.north && a.north >= b.south && a.west <= b.east && a.east >= b.west;
+}
+
+async function addressesInBox(box, limit = 700) {
+  const index = await ensureAddressStore();
+  const results = [];
+  for (const county of METRO_COUNTIES) {
+    const countyBox = index.bounds?.[county];
+    if (!countyBox || !boxesOverlap(box, countyBox)) continue;
+    for await (const row of iterateShard(county)) {
+      if (row.lat < box.south || row.lat > box.north || row.lng < box.west || row.lng > box.east) continue;
+      results.push({
+        address: row.address,
+        lat: row.lat,
+        lng: row.lng,
+        county: row.county,
+        municipality: row.municipality,
+      });
+      if (results.length >= limit) return results;
+    }
+  }
+  return results;
+}
+
+async function readAddressCache() {
+  return ensureAddressStore();
 }
 
 async function writeAddressCache(cache) {
@@ -645,7 +792,7 @@ async function loadPittsburghAddresses() {
     if (cached) {
       pittsburghAddressCache = cached;
       pittsburghAddressProgress = { loading: false, county: "", loaded: cached.loaded, base: cached.loaded };
-      console.log(`metro addresses loaded from cache: ${cached.loaded}`);
+      console.log(`metro addresses indexed from disk: ${cached.loaded}`);
       return cached;
     }
     const addresses = [];
@@ -713,12 +860,13 @@ function addressSubtitle(item) {
   return [[place, "PA"].filter(Boolean).join(", "), county, item.zip].filter(Boolean).join(" · ");
 }
 
-function searchPittsburghAddresses(query) {
-  const cache = pittsburghAddressCache;
+async function searchPittsburghAddresses(query) {
   const needle = normalizeAddress(query);
-  if (!cache || needle.length < 3) return [];
+  if (needle.length < 3) return [];
+  await ensureAddressStore();
   const tokens = needle.split(" ").filter(Boolean);
   const scored = [];
+  const seenStreets = new Set();
   const consider = (item, kind) => {
     const hay = kind === "street" ? item.streetKey : item.key;
     if (!hay) return;
@@ -730,23 +878,40 @@ function searchPittsburghAddresses(query) {
     else return;
     scored.push({ item, kind, score });
   };
-  if (/^\d/.test(needle)) {
-    const number = (needle.match(/^\d+/) || [""])[0];
-    for (const item of cache.byNumber.get(number) || []) consider(item, "house");
-  } else {
-    for (const item of cache.addresses) consider(item, "house");
-    for (const item of cache.streets) consider(item, "street");
+  for (const county of METRO_COUNTIES) {
+    for await (const item of iterateShard(county)) {
+      consider(item, "house");
+      const streetId = `${item.county}|${item.streetKey}`;
+      if (item.streetKey && !seenStreets.has(streetId)) {
+        seenStreets.add(streetId);
+        consider(item, "street");
+      }
+      if (scored.length > 40) {
+        scored.sort((a, b) => b.score - a.score || a.item.key.localeCompare(b.item.key));
+        scored.length = 16;
+      }
+    }
   }
   scored.sort((a, b) => b.score - a.score || a.item.key.localeCompare(b.item.key));
   return scored.slice(0, 8).map(({ item, kind }) => ({
-    title: item.address,
+    title: kind === "street" ? (item.street || item.address) : item.address,
     subtitle: addressSubtitle(item),
-    name: item.address,
+    name: kind === "street" ? (item.street || item.address) : item.address,
     lat: item.lat,
     lng: item.lng,
     county: item.county,
     kind,
   }));
+}
+
+function memorySnapshot() {
+  const memory = process.memoryUsage();
+  const mb = (value) => Math.round((value / 1024 / 1024) * 10) / 10;
+  return {
+    rssMB: mb(memory.rss),
+    heapUsedMB: mb(memory.heapUsed),
+    heapTotalMB: mb(memory.heapTotal),
+  };
 }
 
 const server = http.createServer((req, res) => {
@@ -784,18 +949,30 @@ const server = http.createServer((req, res) => {
     send(pittsburghControls(box));
     return;
   }
+  if (pathname === "/api/memory") {
+    res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-cache" });
+    res.end(JSON.stringify(memorySnapshot()));
+    return;
+  }
   if (pathname === "/api/pittsburgh-addresses") {
     const query = url.searchParams.get("q") || "";
-    loadPittsburghAddresses().then((cache) => {
-      const payload = url.searchParams.get("stats") === "1"
-        ? {
+    const box = readAddressBox(url);
+    loadPittsburghAddresses().then(async (cache) => {
+      let payload;
+      if (url.searchParams.get("stats") === "1") {
+        payload = {
           loaded: cache.loaded,
           official: cache.official,
-          streets: cache.streetsLoaded,
           coverage: cache.coverage,
           byCounty: cache.byCounty,
-        }
-        : { results: searchPittsburghAddresses(query), loaded: cache.loaded, coverage: cache.coverage };
+          memory: memorySnapshot(),
+        };
+      } else if (box) {
+        const results = await addressesInBox(box);
+        payload = { results, loaded: results.length, coverage: cache.coverage, memory: memorySnapshot() };
+      } else {
+        payload = { results: await searchPittsburghAddresses(query), loaded: cache.loaded, coverage: cache.coverage, memory: memorySnapshot() };
+      }
       res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-cache" });
       res.end(JSON.stringify(payload));
     }).catch(() => {
@@ -827,6 +1004,8 @@ const server = http.createServer((req, res) => {
 
 server.listen(port, "0.0.0.0", () => {
   console.log(`house-pin-map listening on ${port}`);
-  loadPittsburghAddresses().catch(() => {});
+  ensureAddressStore().catch((error) => {
+    console.log(`metro address store failed: ${error.message}`);
+  });
   pittsburghControlsAll().catch(() => {});
 });

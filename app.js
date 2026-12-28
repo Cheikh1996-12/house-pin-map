@@ -149,6 +149,8 @@ let routeControlRequest = 0;
 let cityControlMarkers = [];
 let cityControls = null;
 let cityControlsPromise = null;
+let visibleAddressMarkers = [];
+let visibleAddressRequest = 0;
 let startSearchTimer = null;
 let startSearchAbort = null;
 let searchTimer = null;
@@ -2614,6 +2616,52 @@ async function ensurePittsburghCityControls() {
   renderPittsburghCityControls();
 }
 
+function clearVisibleAddresses() {
+  for (const marker of visibleAddressMarkers) marker.remove();
+  visibleAddressMarkers = [];
+}
+
+async function refreshVisibleAddresses() {
+  if (!mapTouchesPittsburgh() || map.getZoom() < 16) {
+    clearVisibleAddresses();
+    return;
+  }
+  const bounds = map.getBounds();
+  const requestId = visibleAddressRequest + 1;
+  visibleAddressRequest = requestId;
+  const params = new URLSearchParams({
+    south: String(bounds.getSouth()),
+    west: String(bounds.getWest()),
+    north: String(bounds.getNorth()),
+    east: String(bounds.getEast()),
+  });
+  try {
+    const response = await fetch(`/api/pittsburgh-addresses?${params}`);
+    if (!response.ok) throw new Error("visible addresses failed");
+    const data = await response.json();
+    if (requestId !== visibleAddressRequest) return;
+    clearVisibleAddresses();
+    for (const item of data.results || []) {
+      if (!Number.isFinite(item.lat) || !Number.isFinite(item.lng)) continue;
+      const marker = L.marker([item.lat, item.lng], {
+        icon: L.divIcon({
+          className: "address-dot-icon",
+          html: `<span class="address-dot" title="${escapeHtml(item.address || "")}"></span>`,
+          iconSize: [8, 8],
+          iconAnchor: [4, 4],
+        }),
+        interactive: false,
+        keyboard: false,
+        zIndexOffset: 420,
+      }).addTo(map);
+      visibleAddressMarkers.push(marker);
+    }
+    window.pittsburghVisibleAddressCount = visibleAddressMarkers.length;
+  } catch {
+    if (requestId === visibleAddressRequest) clearVisibleAddresses();
+  }
+}
+
 function drawRouteControls(route) {
   clearRouteControls();
   if (cityControls && mapTouchesPittsburgh()) return;
@@ -4354,9 +4402,11 @@ map.on("dragstart", () => {
 
 map.on("moveend", () => {
   ensurePittsburghCityControls();
+  refreshVisibleAddresses();
 });
 
 ensurePittsburghCityControls();
+refreshVisibleAddresses();
 
 els.form.addEventListener("submit", (event) => {
   event.preventDefault();

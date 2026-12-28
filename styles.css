@@ -1222,6 +1222,21 @@ body.navigating .route-line {
   stroke-opacity: 1;
 }
 
+.address-dot-icon {
+  background: none;
+  border: 0;
+}
+
+.address-dot {
+  display: block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #1f6f43;
+  border: 1px solid #ffffff;
+  box-shadow: 0 1px 3px rgba(16, 20, 17, 0.35);
+}
+
 .route-control-icon {
   background: none;
   border: 0;
