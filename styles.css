@@ -1210,21 +1210,13 @@ body.navigating .leaflet-control-attribution {
 
 body.navigating .leaflet-control-attribution a { color: #0b57d0 !important; }
 
-body.navigating .route-casing {
-  stroke: #063d1a;
-  stroke-width: 20px;
-  stroke-opacity: 1;
-}
-
-body.navigating .route-line {
-  stroke: #22c55e;
-  stroke-width: 12px;
-  stroke-opacity: 1;
-}
-
 .leaflet-address-pane,
 .leaflet-route-pane {
   pointer-events: none;
+}
+
+.leaflet-route-pane {
+  filter: drop-shadow(0 2px 3px rgba(16, 35, 63, 0.28));
 }
 
 .address-dot-icon {
@@ -1255,6 +1247,10 @@ body.navigating .route-line {
 }
 
 .route-control svg { display: block; }
+
+.route-focus-control .route-control { transform: scale(0.85); }
+.route-overview-control .route-control { transform: scale(0.62); }
+.route-muted-control .route-control { transform: scale(0.7); filter: none; }
 
 .turn-sign-icon {
   background: none;

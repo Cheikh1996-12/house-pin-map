@@ -145,6 +145,8 @@ let destMarker = null;
 let startMarker = null;
 let routeLine = null;
 let routeCasing = null;
+let routeHalo = null;
+let routeShine = null;
 let turnSignMarker = null;
 let routeControlMarkers = [];
 let routeControlRequest = 0;
@@ -1896,7 +1898,7 @@ function setRouteStart(start, { refetch = true } = {}) {
   else if (state.destination) renderDestinationCard();
 }
 
-function clearRouteLine() {
+function clearRouteLine({ keepControls = false } = {}) {
   if (routeLine) {
     routeLine.remove();
     routeLine = null;
@@ -1905,8 +1907,17 @@ function clearRouteLine() {
     routeCasing.remove();
     routeCasing = null;
   }
+  if (routeHalo) {
+    routeHalo.remove();
+    routeHalo = null;
+  }
+  if (routeShine) {
+    routeShine.remove();
+    routeShine = null;
+  }
   clearRouteControls();
   hideTurnSign();
+  if (cityControls && !keepControls) renderPittsburghCityControls();
 }
 
 function hideTurnSign() {
@@ -2346,36 +2357,53 @@ function remainingRouteCoords(route, along) {
 
 function trimDrivenRoute(route, along) {
   if (!route || !routeLine || state.settings.mode === "foot" || !Number.isFinite(along)) return;
-  const coords = remainingRouteCoords(route, along);
-  routeLine.setLatLngs(coords);
-  if (routeCasing) routeCasing.setLatLngs(coords);
+  setRouteCoords(remainingRouteCoords(route, along));
+}
+
+function routeLayers() {
+  return [routeHalo, routeCasing, routeLine, routeShine].filter(Boolean);
+}
+
+function setRouteCoords(coords) {
+  for (const layer of routeLayers()) layer.setLatLngs(coords);
 }
 
 function showFullRouteLine() {
   if (!state.nav.route || !routeLine) return;
-  routeLine.setLatLngs(state.nav.route.coords);
-  if (routeCasing) routeCasing.setLatLngs(state.nav.route.coords);
+  setRouteCoords(state.nav.route.coords);
 }
 
 function styleRouteLine() {
-  if (!routeLine || !routeCasing) return;
-  const on = state.nav.active;
-  routeCasing.setStyle(on
-    ? { color: "#063d1a", weight: 20, opacity: 1 }
-    : { color: "#102033", weight: 10, opacity: 0.85 });
-  routeLine.setStyle(on
-    ? { color: "#22c55e", weight: 12, opacity: 1 }
-    : { color: "#7ec8ff", weight: 6, opacity: 1 });
+  if (!routeLine || !routeCasing || !routeHalo || !routeShine) return;
+  const style = state.nav.active
+    ? {
+      halo: { color: "#ffffff", weight: 21, opacity: 0.95 },
+      casing: { color: "#0b6b34", weight: 17, opacity: 1 },
+      line: { color: "#1fbf5a", weight: 12, opacity: 1 },
+      shine: { color: "#8ef0ad", weight: 3, opacity: 0.55 },
+    }
+    : {
+      halo: { color: "#ffffff", weight: 14, opacity: 0.95 },
+      casing: { color: "#0b4fb3", weight: 11, opacity: 1 },
+      line: { color: "#2f8cff", weight: 7, opacity: 1 },
+      shine: { color: "#b9dcff", weight: 2, opacity: 0.5 },
+    };
+  routeHalo.setStyle(style.halo);
+  routeCasing.setStyle(style.casing);
+  routeLine.setStyle(style.line);
+  routeShine.setStyle(style.shine);
 }
 
 function ensureRouteLine(route) {
   if (!route?.coords?.length) return;
-  if (!routeLine || !routeCasing) {
+  if (!routeLine || !routeCasing || !routeHalo || !routeShine) {
     drawRoute(route);
     return;
   }
-  if (!map.hasLayer(routeCasing)) routeCasing.addTo(map);
-  if (!map.hasLayer(routeLine)) routeLine.addTo(map);
+  const layers = routeLayers();
+  if (layers.some((layer) => !map.hasLayer(layer))) {
+    for (const layer of layers) layer.addTo(map).bringToFront();
+  }
   if (routeLine.getLatLngs().length < 2) showFullRouteLine();
 }
 
@@ -2394,23 +2422,13 @@ function navProjection(lat, lng, route) {
 }
 
 function drawRoute(route) {
-  clearRouteLine();
-  const lineOptions = { pane: "routePane", lineCap: "round", lineJoin: "round", smoothFactor: 0.5 };
-  routeCasing = L.polyline(route.coords, {
-    ...lineOptions,
-    className: "route-casing",
-    color: "#102033",
-    weight: 10,
-    opacity: 0.85,
-    interactive: false,
-  }).addTo(map);
-  routeLine = L.polyline(route.coords, {
-    ...lineOptions,
-    className: "route-line",
-    color: "#7ec8ff",
-    weight: 6,
-    opacity: 1,
-  }).addTo(map);
+  clearRouteLine({ keepControls: true });
+  const lineOptions = { pane: "routePane", lineCap: "round", lineJoin: "round", smoothFactor: 0.8, interactive: false };
+  const layer = (className) => L.polyline(route.coords, { ...lineOptions, className }).addTo(map);
+  routeHalo = layer("route-halo");
+  routeCasing = layer("route-casing");
+  routeLine = layer("route-line");
+  routeShine = layer("route-shine");
   styleRouteLine();
   if (userMarker) userMarker.bringToFront();
   showStartMarker();
@@ -2429,6 +2447,7 @@ function drawRoute(route) {
     }
   }
   showRouteControls(route);
+  if (cityControls) renderPittsburghCityControls();
 }
 
 function clearRouteControls() {
@@ -2602,18 +2621,61 @@ function clearCityControlMarkers() {
   cityControlMarkers = [];
 }
 
+function controlsOnRoute(route) {
+  if (route.cityControls) return route.cityControls;
+  const cell = 0.001;
+  const grid = new Set();
+  const key = (x, y) => `${x}:${y}`;
+  for (let i = 0; i < route.coords.length; i += 1) {
+    const [lat, lng] = route.coords[i];
+    const next = route.coords[i + 1] || route.coords[i];
+    const steps = Math.max(1, Math.ceil(Math.max(Math.abs(next[0] - lat), Math.abs(next[1] - lng)) / (cell / 2)));
+    for (let s = 0; s <= steps; s += 1) {
+      const x = Math.floor((lat + ((next[0] - lat) * s) / steps) / cell);
+      const y = Math.floor((lng + ((next[1] - lng) * s) / steps) / cell);
+      for (let dx = -1; dx <= 1; dx += 1) {
+        for (let dy = -1; dy <= 1; dy += 1) grid.add(key(x + dx, y + dy));
+      }
+    }
+  }
+  const onRoute = new Set();
+  for (const control of cityControls) {
+    if (!grid.has(key(Math.floor(control.lat / cell), Math.floor(control.lng / cell)))) continue;
+    const limit = control.kind === "stop" ? 34 : 32;
+    if (nearestOnRoute(control.lat, control.lng, route.coords, route.cum).distance <= limit) onRoute.add(control);
+  }
+  route.cityControls = onRoute;
+  return onRoute;
+}
+
 function renderPittsburghCityControls() {
   clearCityControlMarkers();
   if (!cityControls || !mapTouchesPittsburgh() || map.getZoom() < 14) return;
   const bounds = map.getBounds().pad(0.12);
-  for (const control of cityControls) {
+  const zoom = map.getZoom();
+  const route = routeLine && state.nav.route ? state.nav.route : null;
+  const onRoute = route ? controlsOnRoute(route) : null;
+  const occupied = new Set();
+  const spacing = zoom < 16 ? 34 : 0;
+  const ordered = onRoute && zoom < 17 ? onRoute : cityControls;
+  for (const control of ordered) {
     if (!bounds.contains([control.lat, control.lng])) continue;
+    const nearby = onRoute ? onRoute.has(control) : true;
+    if (onRoute && !nearby && zoom < 17) continue;
+    if (onRoute && spacing) {
+      const point = map.project([control.lat, control.lng], zoom);
+      const slot = `${Math.floor(point.x / spacing)}:${Math.floor(point.y / spacing)}`;
+      if (occupied.has(slot)) continue;
+      occupied.add(slot);
+    }
     const marker = L.marker([control.lat, control.lng], {
       icon: routeControlIcon(control.kind),
       interactive: false,
       keyboard: false,
-      zIndexOffset: 640,
+      zIndexOffset: nearby ? 640 : 300,
+      opacity: nearby ? 1 : 0.45,
     }).addTo(map);
+    if (onRoute) marker.getElement()?.classList.add(!nearby ? "route-muted-control" : zoom < 16 ? "route-overview-control" : "route-focus-control");
     marker.controlKind = control.kind;
     marker.cityControl = true;
     cityControlMarkers.push(marker);
