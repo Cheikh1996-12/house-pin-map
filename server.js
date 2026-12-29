@@ -1044,6 +1044,42 @@ async function searchPittsburghAddresses(query) {
   return results;
 }
 
+function nearestAddress(lat, lng, radius = 45) {
+  const index = searchIndex;
+  if (!index) return null;
+  const dLat = radius / 110540;
+  const scaleX = 111320 * Math.cos((lat * Math.PI) / 180);
+  const dLng = radius / scaleX;
+  let best = -1;
+  let bestDistance = radius;
+  for (let id = 0; id < index.lat.length; id += 1) {
+    const dy = index.lat[id] - lat;
+    if (dy > dLat || dy < -dLat) continue;
+    const dx = index.lng[id] - lng;
+    if (dx > dLng || dx < -dLng) continue;
+    if (!index.number[id]) continue;
+    const distance = Math.hypot(dx * scaleX, dy * 110540);
+    if (distance < bestDistance) {
+      bestDistance = distance;
+      best = id;
+    }
+  }
+  if (best < 0) return null;
+  const place = titleCase(index.places[index.placeOf[best]]).replace(/^City Of /i, "");
+  let street = titleCase(index.address[best]);
+  if (place && street.toLowerCase().endsWith(` ${place.toLowerCase()}`)) {
+    street = street.slice(0, -(place.length + 1)).trim();
+  }
+  return {
+    address: street,
+    place,
+    label: [street, place].filter(Boolean).join(", "),
+    lat: index.lat[best],
+    lng: index.lng[best],
+    distance: Math.round(bestDistance * 10) / 10,
+  };
+}
+
 function memorySnapshot() {
   const memory = process.memoryUsage();
   const mb = (value) => Math.round((value / 1024 / 1024) * 10) / 10;
@@ -1092,6 +1128,15 @@ const server = http.createServer((req, res) => {
   if (pathname === "/api/memory") {
     res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-cache" });
     res.end(JSON.stringify(memorySnapshot()));
+    return;
+  }
+  if (pathname === "/api/nearest-address") {
+    const lat = Number(url.searchParams.get("lat"));
+    const lng = Number(url.searchParams.get("lng"));
+    const valid = Number.isFinite(lat) && Number.isFinite(lng);
+    res.writeHead(valid ? 200 : 400, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-cache" });
+    const radius = Math.min(45, Math.max(15, Number(url.searchParams.get("radius")) || 35));
+    res.end(JSON.stringify(valid ? { result: nearestAddress(lat, lng, radius) } : { error: "invalid location" }));
     return;
   }
   if (pathname === "/api/pittsburgh-addresses") {

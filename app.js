@@ -523,7 +523,22 @@ function buildingStreetAddress(building, fallback) {
   });
 }
 
-function reverseGeocode(lat, lng) {
+async function localAddressAt(lat, lng) {
+  if (lat < 39.68 || lat > 41.22 || lng < -80.62 || lng > -78.98) return "";
+  const accuracy = state.gps && distanceMeters(lat, lng, state.gps.lat, state.gps.lng) < 5 ? state.gps.accuracy : 10;
+  if (accuracy > 60) return "";
+  const radius = Math.round(Math.min(40, Math.max(25, accuracy * 1.5)));
+  try {
+    const data = await fetchJsonWithTimeout(`/api/nearest-address?lat=${lat}&lng=${lng}&radius=${radius}`, { timeout: 3000 });
+    return data?.result?.label || "";
+  } catch {
+    return "";
+  }
+}
+
+async function reverseGeocode(lat, lng) {
+  const local = await localAddressAt(lat, lng);
+  if (local) return local;
   return enqueueReverse(async () => {
     const original = await nominatimReverseNow(lat, lng);
     let nearby = { buildings: [], streets: [], entrances: [] };
@@ -1207,7 +1222,8 @@ function applyGpsFix(fix) {
     if (!els.startSearch.value || els.startSearch.value === t("start.yourLocation") || els.startSearch.value === keptName) {
       els.startSearch.value = state.routeStart.name;
     }
-    if (!keptName && !state.sim.active) fillGpsAddress("start");
+    if (!state.sim.active) refreshStartAddress(keptName);
+    refreshPreviewFromGps();
   }
   if (state.destination && !state.nav.route && !state.nav.rerouting) {
     fetchRoute({ previewOnly: !state.nav.active });
@@ -1222,6 +1238,154 @@ function applyGpsFix(fix) {
   refreshPositionUi();
 }
 
+const GPS_OPTIONS = { enableHighAccuracy: true, maximumAge: 0, timeout: 15000 };
+const gpsFilter = { lat: null, lng: null, variance: 0, time: 0, accuracy: Infinity, rejected: 0, samples: [], speed: 0, heading: null, last: null };
+let gpsWatchId = null;
+let gpsLastSeen = 0;
+let startAddressFix = null;
+let startAddressPending = false;
+let previewGpsOrigin = null;
+
+function resetGpsFilter() {
+  Object.assign(gpsFilter, { lat: null, lng: null, variance: 0, time: 0, accuracy: Infinity, rejected: 0, samples: [], speed: 0, heading: null, last: null });
+}
+
+function seedGpsFilter(fix, accuracy, time) {
+  Object.assign(gpsFilter, {
+    lat: fix.lat,
+    lng: fix.lng,
+    variance: accuracy * accuracy,
+    time,
+    accuracy,
+    rejected: 0,
+    samples: [{ lat: fix.lat, lng: fix.lng, accuracy, time }],
+    last: { lat: fix.lat, lng: fix.lng, time },
+  });
+  return { ...fix, accuracy };
+}
+
+function weightedGpsCenter(samples) {
+  const average = (list) => {
+    let total = 0;
+    let lat = 0;
+    let lng = 0;
+    for (const sample of list) {
+      const weight = 1 / (sample.accuracy * sample.accuracy);
+      total += weight;
+      lat += sample.lat * weight;
+      lng += sample.lng * weight;
+    }
+    return { lat: lat / total, lng: lng / total, total };
+  };
+  const best = Math.min(...samples.map((sample) => sample.accuracy));
+  const good = samples.filter((sample) => sample.accuracy <= Math.max(best * 2, best + 8));
+  const first = average(good);
+  const kept = good.filter((sample) => distanceMeters(first.lat, first.lng, sample.lat, sample.lng) <= Math.max(sample.accuracy * 2, 12));
+  const center = average(kept.length ? kept : good);
+  const spread = Math.sqrt(kept.reduce((sum, sample) => sum + distanceMeters(center.lat, center.lng, sample.lat, sample.lng) ** 2, 0) / Math.max(1, kept.length));
+  const accuracy = Math.max(3, Math.min(best, Math.max(Math.sqrt(1 / center.total), spread, best * 0.6)));
+  return { lat: center.lat, lng: center.lng, accuracy, count: kept.length };
+}
+
+function moveGpsPoint(lat, lng, heading, meters) {
+  const rad = (heading * Math.PI) / 180;
+  return {
+    lat: lat + (meters * Math.cos(rad)) / 110540,
+    lng: lng + (meters * Math.sin(rad)) / (111320 * Math.cos((lat * Math.PI) / 180)),
+  };
+}
+
+function filterGpsFix(fix, time) {
+  const accuracy = Math.max(3, Number(fix.accuracy) || 50);
+  const elapsed = Math.max(0, (time - gpsFilter.time) / 1000);
+  if (gpsFilter.lat == null || elapsed > 30) return seedGpsFilter(fix, accuracy, time);
+  const jump = distanceMeters(gpsFilter.lat, gpsFilter.lng, fix.lat, fix.lng);
+  const muchWorse = accuracy > Math.max(30, gpsFilter.accuracy * 2.5) && elapsed < 15;
+  const impossible = jump > Math.max(120, accuracy * 3) && jump / Math.max(elapsed, 0.5) > 60;
+  if ((muchWorse || impossible) && gpsFilter.rejected < 3) {
+    gpsFilter.rejected += 1;
+    return null;
+  }
+  if (impossible || (gpsFilter.accuracy > 60 && accuracy < gpsFilter.accuracy / 2 && jump > accuracy)) {
+    return seedGpsFilter(fix, accuracy, time);
+  }
+  gpsFilter.rejected = 0;
+
+  const previous = gpsFilter.last;
+  const step = distanceMeters(previous.lat, previous.lng, fix.lat, fix.lng);
+  const stepTime = Math.max(0.2, (time - previous.time) / 1000);
+  gpsFilter.last = { lat: fix.lat, lng: fix.lng, time };
+  const reported = Number.isFinite(fix.speed) && fix.speed >= 0 ? fix.speed : null;
+  const speed = reported ?? (step > accuracy * 1.5 + 3 ? step / stepTime : 0);
+  let heading = Number.isFinite(fix.heading) && speed > 0.8 ? fix.heading : null;
+  if (heading == null && speed > 0.8 && step > Math.max(4, accuracy)) {
+    heading = bearingDegrees(previous.lat, previous.lng, fix.lat, fix.lng);
+  }
+  const moving = speed > 0.9 || jump > Math.max(accuracy, gpsFilter.accuracy) * 1.8 + 5;
+
+  if (!moving) {
+    gpsFilter.samples = gpsFilter.samples.filter((sample) => time - sample.time < 20000);
+    gpsFilter.samples.push({ lat: fix.lat, lng: fix.lng, accuracy, time });
+    if (gpsFilter.samples.length > 20) gpsFilter.samples.shift();
+    const center = weightedGpsCenter(gpsFilter.samples);
+    Object.assign(gpsFilter, {
+      lat: center.lat,
+      lng: center.lng,
+      accuracy: center.accuracy,
+      variance: center.accuracy * center.accuracy,
+      time,
+      speed: 0,
+    });
+    return { ...fix, lat: center.lat, lng: center.lng, accuracy: center.accuracy, speed: reported ?? 0 };
+  }
+
+  gpsFilter.samples = [{ lat: fix.lat, lng: fix.lng, accuracy, time }];
+  const dt = Math.max(elapsed, 0.2);
+  if (gpsFilter.speed > 0.9 && gpsFilter.heading != null) {
+    const predicted = moveGpsPoint(gpsFilter.lat, gpsFilter.lng, gpsFilter.heading, gpsFilter.speed * Math.min(dt, 3));
+    gpsFilter.lat = predicted.lat;
+    gpsFilter.lng = predicted.lng;
+  }
+  const drift = Math.max(speed, 2) * 0.8 + 2;
+  gpsFilter.variance += dt * drift * drift + (gpsFilter.speed > 0.9 ? 0 : jump * jump * 0.25);
+  const gain = gpsFilter.variance / (gpsFilter.variance + accuracy * accuracy);
+  gpsFilter.lat += gain * (fix.lat - gpsFilter.lat);
+  gpsFilter.lng += gain * (fix.lng - gpsFilter.lng);
+  gpsFilter.variance = (1 - gain) * gpsFilter.variance;
+  gpsFilter.time = time;
+  gpsFilter.accuracy = accuracy;
+  gpsFilter.speed = speed;
+  gpsFilter.heading = heading ?? gpsFilter.heading;
+  return { ...fix, lat: gpsFilter.lat, lng: gpsFilter.lng, accuracy, heading: heading ?? fix.heading, speed };
+}
+
+function handleGpsPosition(position) {
+  if (state.sim.active) return;
+  const { latitude, longitude, accuracy, heading, speed } = position.coords;
+  if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) return;
+  const time = position.timestamp || Date.now();
+  gpsLastSeen = Date.now();
+  if (gpsFilter.lat != null && time <= gpsFilter.time) return;
+  const fix = filterGpsFix({ lat: latitude, lng: longitude, accuracy, heading, speed }, time);
+  if (fix) applyGpsFix(fix);
+}
+
+function handleGpsError(error) {
+  if (error.code === error.PERMISSION_DENIED) {
+    gpsErrorKey = "gps.denied";
+  } else if (error.code === error.TIMEOUT) {
+    gpsErrorKey = "gps.timeout";
+  } else {
+    gpsErrorKey = "gps.unavailable";
+  }
+  renderStatus();
+}
+
+function watchGps() {
+  if (gpsWatchId != null) navigator.geolocation.clearWatch(gpsWatchId);
+  gpsWatchId = navigator.geolocation.watchPosition(handleGpsPosition, handleGpsError, GPS_OPTIONS);
+}
+
 function startGps() {
   if (!("geolocation" in navigator)) {
     gpsErrorKey = "gps.unsupported";
@@ -1233,29 +1397,77 @@ function startGps() {
     renderStatus();
     return;
   }
-  navigator.geolocation.watchPosition(
-    (position) => {
-      if (state.sim.active) return;
-      applyGpsFix({
-        lat: position.coords.latitude,
-        lng: position.coords.longitude,
-        accuracy: position.coords.accuracy,
-        heading: position.coords.heading,
-        speed: position.coords.speed,
-      });
-    },
-    (error) => {
-      if (error.code === error.PERMISSION_DENIED) {
-        gpsErrorKey = "gps.denied";
-      } else if (error.code === error.TIMEOUT) {
-        gpsErrorKey = "gps.timeout";
-      } else {
-        gpsErrorKey = "gps.unavailable";
+  watchGps();
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible" && gpsErrorKey !== "gps.denied") watchGps();
+  });
+  setInterval(() => {
+    if (document.visibilityState !== "visible" || state.sim.active || gpsErrorKey === "gps.denied" || !state.gps) return;
+    const idle = Date.now() - gpsLastSeen;
+    if (idle > 20000) {
+      gpsLastSeen = Date.now();
+      watchGps();
+    } else if (idle > 5000) {
+      navigator.geolocation.getCurrentPosition(handleGpsPosition, () => {}, GPS_OPTIONS);
+    }
+  }, 5000);
+}
+
+async function preciseGpsFix({ target = 10, wait = 8000 } = {}) {
+  if (state.sim.active || !("geolocation" in navigator) || !window.isSecureContext) return state.gps;
+  if (gpsErrorKey === "gps.denied") return state.gps;
+  const settled = () => {
+    if (!state.gps || gpsFilter.lat == null || Date.now() - gpsFilter.time > 4000) return false;
+    if (gpsFilter.speed > 0.9) return state.gps.accuracy <= Math.max(target, 15);
+    return state.gps.accuracy <= target && gpsFilter.samples.length >= 3;
+  };
+  if (settled()) return state.gps;
+  const started = Date.now();
+  let best = state.gps ? state.gps.accuracy : Infinity;
+  let improvedAt = started;
+  const poll = () => navigator.geolocation.getCurrentPosition(handleGpsPosition, () => {}, GPS_OPTIONS);
+  poll();
+  const timer = setInterval(poll, 1000);
+  try {
+    while (Date.now() - started < wait) {
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      if (gpsErrorKey === "gps.denied") break;
+      if (gpsFilter.time < started - 1000) continue;
+      if (settled()) break;
+      if (state.gps && state.gps.accuracy < best - 1) {
+        best = state.gps.accuracy;
+        improvedAt = Date.now();
       }
-      renderStatus();
-    },
-    { enableHighAccuracy: true, maximumAge: 2000, timeout: 12000 },
-  );
+      if (gpsFilter.samples.length >= 5 && Date.now() - improvedAt > 3000 && Date.now() - started > 4000) break;
+    }
+  } finally {
+    clearInterval(timer);
+  }
+  return state.gps;
+}
+
+function refreshStartAddress(keptName) {
+  if (startAddressPending || !state.gps) return;
+  if (keptName && startAddressFix) {
+    const moved = distanceMeters(startAddressFix.lat, startAddressFix.lng, state.gps.lat, state.gps.lng);
+    const improved = startAddressFix.accuracy > 20 && state.gps.accuracy < startAddressFix.accuracy / 2;
+    const threshold = Math.max(15, state.gps.accuracy);
+    if (moved < threshold && !improved) return;
+    if (Date.now() - startAddressFix.at < 4000) return;
+  } else if (keptName) {
+    return;
+  } else if (startAddressFix && Date.now() - startAddressFix.at < 4000) {
+    return;
+  }
+  fillGpsAddress("start");
+}
+
+function refreshPreviewFromGps() {
+  const route = state.nav.route;
+  if (!route || !state.destination || state.nav.active || state.nav.rerouting || state.sim.active) return;
+  if (state.routeStart?.source !== "gps" || !previewGpsOrigin || previewGpsOrigin.route !== route) return;
+  const moved = distanceMeters(previewGpsOrigin.lat, previewGpsOrigin.lng, state.gps.lat, state.gps.lng);
+  if (moved > Math.max(60, state.gps.accuracy * 1.5)) fetchRoute({ previewOnly: true });
 }
 
 function exportPlaces() {
@@ -2257,6 +2469,12 @@ async function fetchValhallaPlan(origin, destination, costing, excludePolygons) 
     costing,
     directions_options: { units: "kilometers" },
   };
+  const gps = state.gps;
+  if (gps && costing === "auto" && gps.speed > 3 && Number.isFinite(gps.heading) && gps.accuracy <= 30
+    && distanceMeters(origin.lat, origin.lng, gps.lat, gps.lng) < 30) {
+    payload.locations[0].heading = Math.round(gps.heading) % 360;
+    payload.locations[0].heading_tolerance = 60;
+  }
   if (excludePolygons.length) payload.exclude_polygons = excludePolygons;
   const response = await fetch("https://valhalla1.openstreetmap.de/route", {
     method: "POST",
@@ -2407,9 +2625,50 @@ function ensureRouteLine(route) {
   if (routeLine.getLatLngs().length < 2) showFullRouteLine();
 }
 
+function headingAwareProjection(lat, lng, route, heading, progress) {
+  const { coords, cum } = route;
+  const scaleX = Math.cos((lat * Math.PI) / 180) * 111320;
+  let best = null;
+  let bestCost = Infinity;
+  for (let i = 0; i < coords.length - 1; i += 1) {
+    const a = coords[i];
+    const b = coords[i + 1];
+    const ax = (a[1] - lng) * scaleX;
+    const ay = (a[0] - lat) * 110540;
+    const dx = (b[1] - a[1]) * scaleX;
+    const dy = (b[0] - a[0]) * 110540;
+    const len2 = dx * dx + dy * dy;
+    if (!len2) continue;
+    const t = Math.max(0, Math.min(1, -(ax * dx + ay * dy) / len2));
+    const distance = Math.hypot(ax + t * dx, ay + t * dy);
+    if (distance > bestCost) continue;
+    const along = cum[i] + t * (cum[i + 1] - cum[i]);
+    const bearing = (Math.atan2(dx, dy) * 180 / Math.PI + 360) % 360;
+    const turn = Math.abs(((bearing - heading + 540) % 360) - 180);
+    let cost = distance + (turn / 180) * 30;
+    if (progress && progress.route === route) {
+      const gap = along - progress.along;
+      if (gap < -40 || gap > 300) cost += 25;
+    }
+    if (cost < bestCost) {
+      bestCost = cost;
+      best = { distance, along };
+    }
+  }
+  return best;
+}
+
 function navProjection(lat, lng, route) {
-  const best = nearestOnRoute(lat, lng, route.coords, route.cum);
+  const gps = state.gps;
   const progress = state.nav.progress;
+  if (gps && !state.sim.active && state.settings.mode !== "foot" && gps.speed > 3 && Number.isFinite(gps.heading)) {
+    const matched = headingAwareProjection(lat, lng, route, gps.heading, progress);
+    if (matched && matched.distance <= 40) {
+      state.nav.progress = { route, along: matched.along };
+      return matched;
+    }
+  }
+  const best = nearestOnRoute(lat, lng, route.coords, route.cum);
   if (progress && progress.route === route && Math.abs(best.along - progress.along) > 80) {
     const local = nearestOnRoute(lat, lng, route.coords, route.cum, progress.along - 60, progress.along + 250);
     if (local.distance < 40 && local.distance <= best.distance + 12) {
@@ -3380,6 +3639,7 @@ async function fetchRoute({ previewOnly = true } = {}) {
     if (requestId !== state.nav.requestId) return false;
     if (!nextRoute?.coords || nextRoute.coords.length < 2) throw new Error("empty route");
     state.nav.route = nextRoute;
+    previewGpsOrigin = state.routeStart?.source === "gps" ? { route: nextRoute, lat: origin.lat, lng: origin.lng } : null;
     if (excludePolygons.length && routeUsesAvoidedStreet(state.nav.route)) {
       throw new Error("closed stretch still used");
     }
@@ -3588,6 +3848,10 @@ function setNavLayout(on) {
   if (userMarker) {
     userMarker.setRadius(on ? 11 : 8);
     userMarker.bringToFront();
+    if (!on && state.gps) {
+      userMarker.setLatLng([state.gps.lat, state.gps.lng]);
+      accuracyCircle?.setLatLng([state.gps.lat, state.gps.lng]);
+    }
   }
   showStartMarker();
   map.invalidateSize();
@@ -3645,6 +3909,10 @@ function updateNavigation() {
   const routePoint = pointAlongRoute(route, proj.along);
   const heading = Number.isFinite(state.gps?.heading) ? state.gps.heading : routePoint.heading;
   placeVehicle(guide.lat, guide.lng, heading);
+  if (userMarker && state.gps && proj.distance <= Math.max(25, state.gps.accuracy || 0)) {
+    userMarker.setLatLng([routePoint.lat, routePoint.lng]);
+    accuracyCircle?.setLatLng([routePoint.lat, routePoint.lng]);
+  }
   syncRouteControlVisibility();
   state.nav.deviation = proj.distance;
   const deviationText = proj.distance > 12
@@ -3696,6 +3964,8 @@ function updateNavigation() {
     }
     state.nav.phase = state.nav.rerouting ? "RECALCULATING" : "OFF_ROUTE";
     placeVehicle(guide.lat, guide.lng, heading);
+    userMarker?.setLatLng([guide.lat, guide.lng]);
+    accuracyCircle?.setLatLng([guide.lat, guide.lng]);
     if (state.nav.follow) keepRouteInView(guide.lat, guide.lng, !driving);
     if (!state.nav.rerouting && !state.nav.offRouteTimer && Date.now() >= (state.nav.rerouteRetryAt || 0)) {
       const startReroute = () => {
@@ -4087,6 +4357,7 @@ function syncSimButtons() {
 }
 
 function stopSimulation({ keepFix = false } = {}) {
+  if (state.sim.active) resetGpsFilter();
   if (state.sim.timer) {
     clearInterval(state.sim.timer);
     state.sim.timer = 0;
@@ -4157,11 +4428,18 @@ async function fillGpsAddress(which) {
   const lat = point.lat;
   const lng = point.lng;
   const lang = currentLang;
+  const previousName = state.routeStart?.name;
+  if (which === "start") {
+    startAddressPending = true;
+    startAddressFix = { lat, lng, accuracy: state.gps?.accuracy || 50, at: Date.now() };
+  }
   try {
     const address = await reverseGeocode(lat, lng);
     if (which === "start" && state.routeStart?.source === "gps") {
+      const typed = els.startSearch.value;
+      const untouched = !typed || typed === previousName || typed === state.routeStart.name || typed === t("start.yourLocation");
       state.routeStart.name = address;
-      els.startSearch.value = address;
+      if (untouched) els.startSearch.value = address;
     }
     if (which === "dest" && state.destination?.source === "gps") {
       state.destination.name = address;
@@ -4172,15 +4450,22 @@ async function fillGpsAddress(which) {
     return address;
   } catch {
     return "";
+  } finally {
+    if (which === "start") startAddressPending = false;
   }
 }
 
 async function useGpsForStart() {
+  if (!state.gps && gpsErrorKey) {
+    setSearchStatus(gpsMessage());
+    return;
+  }
+  setSearchStatus(t("search.locating"));
+  await preciseGpsFix();
   if (!state.gps) {
     setSearchStatus(gpsMessage() || t("gps.waiting"));
     return;
   }
-  setSearchStatus(t("search.locating"));
   setRouteStart({
     lat: state.gps.lat,
     lng: state.gps.lng,
@@ -4270,12 +4555,18 @@ els.useGpsStart.addEventListener("blur", () => setTimeout(hideStartGpsButton, 15
 els.useGpsStart.addEventListener("click", () => useGpsForStart());
 
 async function useGpsForDest() {
+  if (!state.gps && gpsErrorKey) {
+    setSearchStatus(gpsMessage());
+    return;
+  }
+  setSearchStatus(t("search.locating"));
+  await preciseGpsFix();
   if (!state.gps) {
     setSearchStatus(gpsMessage() || t("gps.waiting"));
     return;
   }
-  setSearchStatus(t("search.locating"));
-  const address = await reverseGeocode(state.gps.lat, state.gps.lng).catch(() => "");
+  const { lat, lng } = state.gps;
+  const address = await reverseGeocode(lat, lng).catch(() => "");
   if (!address) {
     setSearchStatus(t("search.reverseFailed"));
     return;
@@ -4283,8 +4574,8 @@ async function useGpsForDest() {
   els.addressSearch.value = address;
   selectDestination({
     name: address,
-    lat: state.gps.lat,
-    lng: state.gps.lng,
+    lat,
+    lng,
     source: "gps",
   });
 }
@@ -4337,10 +4628,16 @@ async function submitSearchField(input, list, select) {
 async function resolveStartInput() {
   const typed = els.startSearch.value.trim();
   if (state.routeStart && (!typed || typed === startDisplayName(state.routeStart) || typed === state.routeStart.name)) {
+    if (state.routeStart.source === "gps" && state.gps) {
+      await preciseGpsFix({ wait: 4000 });
+      state.routeStart.lat = state.gps.lat;
+      state.routeStart.lng = state.gps.lng;
+    }
     return state.routeStart;
   }
   if (!typed || typed === t("start.yourLocation")) {
     if (!state.gps) return null;
+    await preciseGpsFix({ wait: 4000 });
     const address = state.routeStart?.source === "gps" && state.routeStart.name && state.routeStart.name !== t("start.yourLocation")
       ? state.routeStart.name
       : (await reverseGeocode(state.gps.lat, state.gps.lng).catch(() => t("start.yourLocation")));
@@ -4618,7 +4915,11 @@ els.togglePin.addEventListener("click", () => {
   els.togglePin.textContent = showing ? t("form.show") : t("form.hide");
 });
 
-els.useGps.addEventListener("click", () => {
+els.useGps.addEventListener("click", async () => {
+  if (state.gps || !gpsErrorKey) {
+    showFormMessage(t("gps.refining"), "");
+    await preciseGpsFix();
+  }
   if (!state.gps) {
     showFormMessage(gpsMessage() || t("gps.waiting"), "");
     return;
