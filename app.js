@@ -128,6 +128,8 @@ const els = {
 
 const map = L.map("map", { zoomControl: false }).setView([20, 0], 2);
 L.control.zoom({ position: "topright" }).addTo(map);
+map.createPane("addressPane").style.zIndex = 410;
+map.createPane("routePane").style.zIndex = 450;
 L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
   maxZoom: 19,
   attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>',
@@ -1213,7 +1215,7 @@ function applyGpsFix(fix) {
     const driving = state.settings.mode !== "foot";
     const followLat = driving && carMotion.lat != null ? carMotion.lat : ll[0];
     const followLng = driving && carMotion.lng != null ? carMotion.lng : ll[1];
-    map.setView([followLat, followLng], Math.max(map.getZoom(), navZoom()), { animate: !driving });
+    keepRouteInView(followLat, followLng, !driving);
   }
   refreshPositionUi();
 }
@@ -2101,9 +2103,10 @@ function cumulativeDistances(coords) {
   return cum;
 }
 
-function nearestOnRoute(lat, lng, coords, cum) {
+function nearestOnRoute(lat, lng, coords, cum, from = -Infinity, to = Infinity) {
   let best = { distance: Infinity, along: 0 };
   for (let i = 0; i < coords.length - 1; i += 1) {
+    if (cum[i + 1] < from || cum[i] > to) continue;
     const a = coords[i];
     const b = coords[i + 1];
     const origin = a[0] * Math.PI / 180;
@@ -2354,9 +2357,47 @@ function showFullRouteLine() {
   if (routeCasing) routeCasing.setLatLngs(state.nav.route.coords);
 }
 
+function styleRouteLine() {
+  if (!routeLine || !routeCasing) return;
+  const on = state.nav.active;
+  routeCasing.setStyle(on
+    ? { color: "#063d1a", weight: 20, opacity: 1 }
+    : { color: "#102033", weight: 10, opacity: 0.85 });
+  routeLine.setStyle(on
+    ? { color: "#22c55e", weight: 12, opacity: 1 }
+    : { color: "#7ec8ff", weight: 6, opacity: 1 });
+}
+
+function ensureRouteLine(route) {
+  if (!route?.coords?.length) return;
+  if (!routeLine || !routeCasing) {
+    drawRoute(route);
+    return;
+  }
+  if (!map.hasLayer(routeCasing)) routeCasing.addTo(map);
+  if (!map.hasLayer(routeLine)) routeLine.addTo(map);
+  if (routeLine.getLatLngs().length < 2) showFullRouteLine();
+}
+
+function navProjection(lat, lng, route) {
+  const best = nearestOnRoute(lat, lng, route.coords, route.cum);
+  const progress = state.nav.progress;
+  if (progress && progress.route === route && Math.abs(best.along - progress.along) > 80) {
+    const local = nearestOnRoute(lat, lng, route.coords, route.cum, progress.along - 60, progress.along + 250);
+    if (local.distance < 40 && local.distance <= best.distance + 12) {
+      progress.along = local.along;
+      return local;
+    }
+  }
+  state.nav.progress = { route, along: best.along };
+  return best;
+}
+
 function drawRoute(route) {
   clearRouteLine();
+  const lineOptions = { pane: "routePane", lineCap: "round", lineJoin: "round", smoothFactor: 0.5 };
   routeCasing = L.polyline(route.coords, {
+    ...lineOptions,
     className: "route-casing",
     color: "#102033",
     weight: 10,
@@ -2364,11 +2405,13 @@ function drawRoute(route) {
     interactive: false,
   }).addTo(map);
   routeLine = L.polyline(route.coords, {
+    ...lineOptions,
     className: "route-line",
     color: "#7ec8ff",
     weight: 6,
     opacity: 1,
   }).addTo(map);
+  styleRouteLine();
   if (userMarker) userMarker.bringToFront();
   showStartMarker();
   showDestinationMarker();
@@ -2381,7 +2424,7 @@ function drawRoute(route) {
   } else if (state.settings.mode !== "foot") {
     const guide = state.gps || state.routeStart;
     if (guide) {
-      const proj = nearestOnRoute(guide.lat, guide.lng, route.coords, route.cum);
+      const proj = navProjection(guide.lat, guide.lng, route);
       trimDrivenRoute(route, proj.along);
     }
   }
@@ -2650,6 +2693,7 @@ async function refreshVisibleAddresses() {
           iconSize: [8, 8],
           iconAnchor: [4, 4],
         }),
+        pane: "addressPane",
         interactive: false,
         keyboard: false,
         zIndexOffset: 420,
@@ -3256,6 +3300,7 @@ async function fetchRoute({ previewOnly = true } = {}) {
   }
   const requestId = state.nav.requestId + 1;
   state.nav.requestId = requestId;
+  const previousRoute = state.nav.active ? state.nav.route : null;
   state.nav.rerouting = true;
   if (state.nav.active) state.nav.phase = "RECALCULATING";
   setRouteLoading(true);
@@ -3269,8 +3314,10 @@ async function fetchRoute({ previewOnly = true } = {}) {
   try {
     const excludePolygons = closurePolygons();
     if (requestId !== state.nav.requestId) return false;
-    state.nav.route = await requestRoutePlan(routeFrom, state.destination, costing, excludePolygons);
+    const nextRoute = await requestRoutePlan(routeFrom, state.destination, costing, excludePolygons);
     if (requestId !== state.nav.requestId) return false;
+    if (!nextRoute?.coords || nextRoute.coords.length < 2) throw new Error("empty route");
+    state.nav.route = nextRoute;
     if (excludePolygons.length && routeUsesAvoidedStreet(state.nav.route)) {
       throw new Error("closed stretch still used");
     }
@@ -3291,6 +3338,7 @@ async function fetchRoute({ previewOnly = true } = {}) {
       fillGpsAddress("start");
     }
     state.nav.routeError = false;
+    state.nav.rerouteRetryAt = 0;
     state.nav.spokenKey = "";
     state.nav.spokenSoon = "";
     state.nav.offRouteSince = 0;
@@ -3303,6 +3351,18 @@ async function fetchRoute({ previewOnly = true } = {}) {
     return true;
   } catch {
     if (requestId !== state.nav.requestId) return false;
+    if (previousRoute && state.nav.active) {
+      state.nav.route = previousRoute;
+      state.nav.routeError = false;
+      state.nav.rerouteRetryAt = Date.now() + 5000;
+      state.nav.phase = "OFF_ROUTE";
+      ensureRouteLine(previousRoute);
+      renderDestinationCard();
+      setTimeout(() => {
+        if (state.nav.active && state.nav.route === previousRoute && !state.nav.rerouting) updateNavigation();
+      }, 5100);
+      return false;
+    }
     state.nav.route = null;
     state.nav.routeError = true;
     clearRouteLine();
@@ -3408,15 +3468,61 @@ function navZoom() {
   return 18;
 }
 
+function vehiclePosition() {
+  const motion = state.settings.mode === "foot" ? walkMotion : carMotion;
+  if (motion.lat != null && motion.lng != null) return { lat: motion.lat, lng: motion.lng };
+  return state.gps || state.routeStart;
+}
+
+function keepRouteInView(lat, lng, animate = false) {
+  if (!state.nav.active || !state.nav.follow) return;
+  if (!Number.isFinite(lat) || !Number.isFinite(lng)) return;
+  let center = [lat, lng];
+  let zoom = Math.max(map.getZoom(), navZoom());
+  const route = state.nav.route;
+  const offRoute = state.nav.phase === "OFF_ROUTE" || state.nav.phase === "RECALCULATING" || Boolean(state.sim.offset);
+  if (route?.coords?.length && offRoute) {
+    const proj = nearestOnRoute(lat, lng, route.coords, route.cum);
+    if (proj.distance > 20) {
+      const onRoute = pointAlongRoute(route, proj.along);
+      const ahead = pointAlongRoute(route, proj.along + 40);
+      const bounds = L.latLngBounds([[lat, lng], [onRoute.lat, onRoute.lng], [ahead.lat, ahead.lng]]);
+      const fit = map.getBoundsZoom(bounds, false, L.point(120, 120));
+      if (fit < zoom) {
+        zoom = Math.max(map.getMinZoom(), fit);
+        center = bounds.getCenter();
+      }
+    }
+  }
+  map.setView(center, zoom, { animate });
+}
+
 function followDrivingView(lat, lng) {
   if (!state.nav.active || !state.nav.follow || state.settings.mode === "foot") return;
-  if (!Number.isFinite(lat) || !Number.isFinite(lng)) return;
-  map.setView([lat, lng], Math.max(map.getZoom(), navZoom()), { animate: false });
+  keepRouteInView(lat, lng, false);
+}
+
+let followResumeTimer = 0;
+
+function scheduleFollowResume() {
+  clearTimeout(followResumeTimer);
+  followResumeTimer = setTimeout(() => {
+    followResumeTimer = 0;
+    if (!state.nav.active || state.nav.follow) return;
+    if (state.closing) {
+      scheduleFollowResume();
+      return;
+    }
+    state.nav.follow = true;
+    const pos = vehiclePosition();
+    if (pos) keepRouteInView(pos.lat, pos.lng, true);
+  }, 5000);
 }
 
 function setNavLayout(on) {
   if (document.body.classList.contains("navigating") === on) return;
   document.body.classList.toggle("navigating", on);
+  styleRouteLine();
   if (userMarker) {
     userMarker.setRadius(on ? 11 : 8);
     userMarker.bringToFront();
@@ -3468,7 +3574,8 @@ function updateNavigation() {
     });
     return;
   }
-  const proj = nearestOnRoute(guide.lat, guide.lng, route.coords, route.cum);
+  ensureRouteLine(route);
+  const proj = navProjection(guide.lat, guide.lng, route);
   const total = route.cum[route.cum.length - 1] || route.distance;
   const remaining = Math.max(0, total - proj.along);
   const destDistance = distanceMeters(guide.lat, guide.lng, state.destination.lat, state.destination.lng);
@@ -3526,7 +3633,9 @@ function updateNavigation() {
       return;
     }
     state.nav.phase = state.nav.rerouting ? "RECALCULATING" : "OFF_ROUTE";
-    if (!state.nav.rerouting && !state.nav.offRouteTimer) {
+    placeVehicle(guide.lat, guide.lng, heading);
+    if (state.nav.follow) keepRouteInView(guide.lat, guide.lng, !driving);
+    if (!state.nav.rerouting && !state.nav.offRouteTimer && Date.now() >= (state.nav.rerouteRetryAt || 0)) {
       const startReroute = () => {
         state.nav.offRouteTimer = 0;
         state.nav.recalcAt = 0;
@@ -3745,7 +3854,7 @@ function placeVehicle(lat, lng, heading) {
     const route = state.nav.route;
     const offRoute = state.nav.phase === "OFF_ROUTE" || state.nav.phase === "RECALCULATING" || Boolean(state.sim.offset);
     if (route && !offRoute) {
-      const proj = nearestOnRoute(lat, lng, route.coords, route.cum);
+      const proj = navProjection(lat, lng, route);
       const point = pointAlongRoute(route, proj.along);
       animateDrivingCar(route, proj.along, point.lat, point.lng, point.heading);
       return;
@@ -3766,7 +3875,7 @@ function placeVehicle(lat, lng, heading) {
   const route = state.nav.route;
   const offRoute = state.nav.phase === "OFF_ROUTE" || state.nav.phase === "RECALCULATING" || Boolean(state.sim.offset);
   if (route && !offRoute) {
-    const proj = nearestOnRoute(lat, lng, route.coords, route.cum);
+    const proj = navProjection(lat, lng, route);
     const point = pointAlongRoute(route, proj.along);
     animateWalking(route, proj.along, point.lat, point.lng, point.heading);
     return;
@@ -3803,6 +3912,9 @@ async function startNavigation() {
   state.nav.phase = "DRIVING";
   state.nav.bannerClosed = false;
   state.nav.follow = true;
+  state.nav.progress = null;
+  state.nav.rerouteRetryAt = 0;
+  clearTimeout(followResumeTimer);
   state.nav.spokenKey = "";
   state.nav.spokenSoon = "";
   speechGuide.reset();
@@ -3829,7 +3941,9 @@ async function startNavigation() {
   updateNavigation();
   map.invalidateSize();
   if (state.gps) {
-    map.setView([state.gps.lat, state.gps.lng], navZoom());
+    const pos = vehiclePosition() || state.gps;
+    map.setView([pos.lat, pos.lng], navZoom(), { animate: false });
+    keepRouteInView(pos.lat, pos.lng, false);
   } else if (routeLine) {
     map.fitBounds(routeLine.getBounds(), { padding: [48, 48], maxZoom: 17 });
   }
@@ -3842,6 +3956,9 @@ function stopNavigation({ keepDestination = true } = {}) {
   state.nav.phase = "IDLE";
   state.nav.bannerClosed = false;
   state.nav.follow = true;
+  state.nav.progress = null;
+  state.nav.rerouteRetryAt = 0;
+  clearTimeout(followResumeTimer);
   state.nav.offRouteSince = 0;
   if (state.nav.offRouteTimer) {
     clearTimeout(state.nav.offRouteTimer);
@@ -4397,7 +4514,13 @@ els.navSimDeviate.addEventListener("click", () => leaveSimRoute());
 els.navSimRejoin.addEventListener("click", () => rejoinSimRoute());
 
 map.on("dragstart", () => {
-  if (state.nav.active) state.nav.follow = false;
+  if (!state.nav.active) return;
+  state.nav.follow = false;
+  clearTimeout(followResumeTimer);
+});
+
+map.on("dragend", () => {
+  if (state.nav.active && !state.nav.follow) scheduleFollowResume();
 });
 
 map.on("moveend", () => {
@@ -4530,8 +4653,14 @@ els.recenter.addEventListener("click", () => {
     showFormMessage(gpsMessage() || t("gps.none"), "");
     return;
   }
-  if (state.nav.active) state.nav.follow = true;
-  map.setView([pos.lat, pos.lng], Math.max(map.getZoom(), state.nav.active ? navZoom() : 16));
+  if (state.nav.active) {
+    state.nav.follow = true;
+    clearTimeout(followResumeTimer);
+    const vehicle = vehiclePosition() || pos;
+    keepRouteInView(vehicle.lat, vehicle.lng, true);
+    return;
+  }
+  map.setView([pos.lat, pos.lng], Math.max(map.getZoom(), 16));
 });
 
 els.exportBtn.addEventListener("click", exportPlaces);

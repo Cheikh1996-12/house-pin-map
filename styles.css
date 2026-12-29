@@ -1211,15 +1211,20 @@ body.navigating .leaflet-control-attribution {
 body.navigating .leaflet-control-attribution a { color: #0b57d0 !important; }
 
 body.navigating .route-casing {
-  stroke: #ffffff;
-  stroke-width: 14px;
-  stroke-opacity: 0.96;
+  stroke: #063d1a;
+  stroke-width: 20px;
+  stroke-opacity: 1;
 }
 
 body.navigating .route-line {
-  stroke: #1f9d45;
-  stroke-width: 8px;
+  stroke: #22c55e;
+  stroke-width: 12px;
   stroke-opacity: 1;
+}
+
+.leaflet-address-pane,
+.leaflet-route-pane {
+  pointer-events: none;
 }
 
 .address-dot-icon {
