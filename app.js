@@ -112,19 +112,14 @@ const els = {
   navSimRejoin: document.getElementById("nav-sim-rejoin"),
   langSelect: document.getElementById("lang-select"),
   routeStart: document.getElementById("route-start"),
-  avoidSearch: document.getElementById("avoid-search"),
-  avoidAdd: document.getElementById("avoid-add"),
-  avoidCurrent: document.getElementById("avoid-current"),
   avoidClosed: document.getElementById("avoid-closed"),
-  avoidResults: document.getElementById("avoid-results"),
-  avoidList: document.getElementById("avoid-list"),
   avoidFinish: document.getElementById("avoid-finish"),
   avoidCancel: document.getElementById("avoid-cancel"),
   avoidDrawActions: document.getElementById("avoid-draw-actions"),
-  avoidHint: document.getElementById("avoid-hint"),
 };
 
 const map = L.map("map", { zoomControl: false }).setView([20, 0], 2);
+const turnZoom = { zoom: 18, target: 18, close: false, frame: 0, last: 0, center: null, live: false, shift: 0, shiftTarget: 0, lead: 0 };
 L.control.zoom({ position: "topright" }).addTo(map);
 
 const mapTurn = {
@@ -169,6 +164,7 @@ function releaseDetachedTouch(event) {
 }
 
 function holdMap() {
+  settleTurnZoom();
   mapTouch.held = true;
   clearTimeout(followResumeTimer);
   map._stop();
@@ -300,7 +296,8 @@ function resetMapHeading() {
 map.createPane("addressPane").style.zIndex = 410;
 map.createPane("routePane").style.zIndex = 450;
 L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
-  maxZoom: 19,
+  maxZoom: 20,
+  maxNativeZoom: 19,
   attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>',
 }).addTo(map);
 
@@ -357,8 +354,6 @@ let startSearchTimer = null;
 let startSearchAbort = null;
 let searchTimer = null;
 let searchAbort = null;
-let avoidSearchTimer = null;
-let avoidSearchAbort = null;
 let lastAvoidRoute = null;
 let closureDraft = [];
 let closureLabel = "";
@@ -944,8 +939,8 @@ function syncArmUi() {
 }
 
 function setDraft(lat, lng, { pan = true } = {}) {
-  const latStr = Number(lat).toFixed(6);
-  const lngStr = Number(lng).toFixed(6);
+  const latStr = Number(lat).toFixed(7);
+  const lngStr = Number(lng).toFixed(7);
   if (els.lat.value !== latStr) els.lat.value = latStr;
   if (els.lng.value !== lngStr) els.lng.value = lngStr;
   if (!draftMarker) {
@@ -1476,7 +1471,7 @@ function applyGpsFix(fix) {
 }
 
 const GPS_OPTIONS = { enableHighAccuracy: true, maximumAge: 0, timeout: 15000 };
-const gpsFilter = { lat: null, lng: null, variance: 0, time: 0, accuracy: Infinity, rejected: 0, samples: [], speed: 0, heading: null, last: null };
+const gpsFilter = { lat: null, lng: null, variance: 0, time: 0, accuracy: Infinity, rejected: 0, samples: [], speed: 0, heading: null, last: null, suspect: null, track: [], received: 0, doppler: false };
 let gpsWatchId = null;
 let gpsLastSeen = 0;
 let startAddressFix = null;
@@ -1484,7 +1479,7 @@ let startAddressPending = false;
 let previewGpsOrigin = null;
 
 function resetGpsFilter() {
-  Object.assign(gpsFilter, { lat: null, lng: null, variance: 0, time: 0, accuracy: Infinity, rejected: 0, samples: [], speed: 0, heading: null, last: null });
+  Object.assign(gpsFilter, { lat: null, lng: null, variance: 0, time: 0, accuracy: Infinity, rejected: 0, samples: [], speed: 0, heading: null, last: null, suspect: null, track: [], received: 0, doppler: false, hasSpeed: false, moving: false });
 }
 
 function seedGpsFilter(fix, accuracy, time) {
@@ -1497,17 +1492,29 @@ function seedGpsFilter(fix, accuracy, time) {
     rejected: 0,
     samples: [{ lat: fix.lat, lng: fix.lng, accuracy, time }],
     last: { lat: fix.lat, lng: fix.lng, time },
+    track: [{ lat: fix.lat, lng: fix.lng, accuracy, time }],
+    suspect: null,
+    speed: 0,
+    heading: null,
+    doppler: false,
+    moving: false,
   });
   return { ...fix, accuracy };
 }
 
+function gpsMedian(values) {
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+}
+
 function weightedGpsCenter(samples) {
-  const average = (list) => {
+  const average = (list, scale = () => 1) => {
     let total = 0;
     let lat = 0;
     let lng = 0;
     for (const sample of list) {
-      const weight = 1 / (sample.accuracy * sample.accuracy);
+      const weight = scale(sample) / (sample.accuracy * sample.accuracy);
       total += weight;
       lat += sample.lat * weight;
       lng += sample.lng * weight;
@@ -1515,13 +1522,49 @@ function weightedGpsCenter(samples) {
     return { lat: lat / total, lng: lng / total, total };
   };
   const best = Math.min(...samples.map((sample) => sample.accuracy));
-  const good = samples.filter((sample) => sample.accuracy <= Math.max(best * 2, best + 8));
-  const first = average(good);
-  const kept = good.filter((sample) => distanceMeters(first.lat, first.lng, sample.lat, sample.lng) <= Math.max(sample.accuracy * 2, 12));
-  const center = average(kept.length ? kept : good);
-  const spread = Math.sqrt(kept.reduce((sum, sample) => sum + distanceMeters(center.lat, center.lng, sample.lat, sample.lng) ** 2, 0) / Math.max(1, kept.length));
-  const accuracy = Math.max(3, Math.min(best, Math.max(Math.sqrt(1 / center.total), spread, best * 0.6)));
-  return { lat: center.lat, lng: center.lng, accuracy, count: kept.length };
+  const good = samples.filter((sample) => sample.accuracy <= Math.max(best * 2, best + 6));
+  const anchor = good.length >= 5
+    ? { lat: gpsMedian(good.map((sample) => sample.lat)), lng: gpsMedian(good.map((sample) => sample.lng)) }
+    : average(good);
+  const kept = good.filter((sample) => distanceMeters(anchor.lat, anchor.lng, sample.lat, sample.lng) <= Math.max(sample.accuracy * 2, 10));
+  const used = kept.length ? kept : good;
+  let center = average(used);
+  // Down-weight readings far from the cluster so a stray fix pulls the result less.
+  for (let i = 0; i < 3 && used.length >= 5; i += 1) {
+    const from = center;
+    const gaps = new Map(used.map((sample) => [sample, distanceMeters(from.lat, from.lng, sample.lat, sample.lng)]));
+    const limit = Math.max(1.5, gpsMedian([...gaps.values()]) * 1.8);
+    center = average(used, (sample) => (gaps.get(sample) > limit ? limit / gaps.get(sample) : 1));
+  }
+  const spread = Math.sqrt(used.reduce((sum, sample) => sum + distanceMeters(center.lat, center.lng, sample.lat, sample.lng) ** 2, 0) / used.length);
+  const accuracy = Math.max(Math.min(3, best), Math.min(best, Math.max(Math.sqrt(1 / center.total), spread, best * 0.6)));
+  return { lat: center.lat, lng: center.lng, accuracy, count: used.length, spread };
+}
+
+// Steady travel over several seconds, for devices that report no speed.
+function gpsTrackMotion(track, accuracy) {
+  const recent = track.filter((sample) => track[track.length - 1].time - sample.time <= 10000);
+  if (recent.length < 6) return null;
+  const third = Math.floor(recent.length / 3);
+  const mean = (list) => ({
+    lat: gpsMedian(list.map((s) => s.lat)),
+    lng: gpsMedian(list.map((s) => s.lng)),
+    time: list.reduce((sum, s) => sum + s.time, 0) / list.length,
+  });
+  const a = mean(recent.slice(0, third));
+  const m = mean(recent.slice(third, -third));
+  const b = mean(recent.slice(-third));
+  const seconds = (b.time - a.time) / 1000;
+  const moved = distanceMeters(a.lat, a.lng, b.lat, b.lng);
+  const scatter = gpsMedian(recent.slice(-third).map((s) => distanceMeters(b.lat, b.lng, s.lat, s.lng)));
+  if (seconds < 3 || moved < Math.max(6, accuracy * 1.5, scatter * 2.5)) return null;
+  const speed = moved / seconds;
+  if (speed < 0.8) return null;
+  const first = distanceMeters(a.lat, a.lng, m.lat, m.lng);
+  const second = distanceMeters(m.lat, m.lng, b.lat, b.lng);
+  if (Math.min(first, second) < moved * 0.25) return null;
+  if (Math.abs(angleDelta(bearingDegrees(a.lat, a.lng, m.lat, m.lng), bearingDegrees(m.lat, m.lng, b.lat, b.lng))) > 60) return null;
+  return { speed, heading: bearingDegrees(a.lat, a.lng, b.lat, b.lng) };
 }
 
 function moveGpsPoint(lat, lng, heading, meters) {
@@ -1533,7 +1576,7 @@ function moveGpsPoint(lat, lng, heading, meters) {
 }
 
 function filterGpsFix(fix, time) {
-  const accuracy = Math.max(3, Number(fix.accuracy) || 50);
+  const accuracy = Math.max(1, Number(fix.accuracy) || 50);
   const elapsed = Math.max(0, (time - gpsFilter.time) / 1000);
   if (gpsFilter.lat == null || elapsed > 30) return seedGpsFilter(fix, accuracy, time);
   const jump = distanceMeters(gpsFilter.lat, gpsFilter.lng, fix.lat, fix.lng);
@@ -1551,20 +1594,75 @@ function filterGpsFix(fix, time) {
   const previous = gpsFilter.last;
   const step = distanceMeters(previous.lat, previous.lng, fix.lat, fix.lng);
   const stepTime = Math.max(0.2, (time - previous.time) / 1000);
-  gpsFilter.last = { lat: fix.lat, lng: fix.lng, time };
+  const sample = { lat: fix.lat, lng: fix.lng, accuracy, time };
   const reported = Number.isFinite(fix.speed) && fix.speed >= 0 ? fix.speed : null;
-  const speed = reported ?? (step > accuracy * 1.5 + 3 ? step / stepTime : 0);
+  const track = [...gpsFilter.track.filter((item) => time - item.time <= 10000), sample];
+  const wasMoving = gpsFilter.moving;
+  const still = !wasMoving && gpsFilter.samples.length >= 4;
+  const reach = Math.max(accuracy, gpsFilter.accuracy) * 1.8 + 5;
+  const jumped = jump > reach;
+
+  // One stray reading while standing still waits for a second reading to confirm it.
+  const strayMotion = still && reported != null && reported > 0.9 && reported < 3 && jump < Math.max(accuracy, 4);
+  if (still && !gpsFilter.suspect && accuracy > gpsFilter.accuracy * 0.6 && ((jumped && !(reported > 3)) || strayMotion)) {
+    gpsFilter.suspect = sample;
+    return null;
+  }
+  const confirmed = gpsFilter.suspect && jumped ? gpsFilter.suspect : null;
+  gpsFilter.suspect = null;
+  gpsFilter.last = { lat: fix.lat, lng: fix.lng, time };
+  gpsFilter.track = track;
+
+  // Some devices report a speed of 0 even while moving.
+  if (reported > 0) gpsFilter.hasSpeed = true;
+  let motion = reported == null || (reported === 0 && !gpsFilter.hasSpeed) ? gpsTrackMotion(track, accuracy) : null;
+  if (motion && reported === 0 && !wasMoving && jump < Math.max(6, accuracy * 1.2)) motion = null;
+  const speed = motion?.speed ?? reported ?? (!still && step > accuracy * 1.5 + 3 ? step / stepTime : 0);
+  const doppler = reported != null && Number.isFinite(fix.heading) && speed > 1;
   let heading = Number.isFinite(fix.heading) && speed > 0.8 ? fix.heading : null;
+  if (heading == null && motion) heading = motion.heading;
   if (heading == null && speed > 0.8 && step > Math.max(4, accuracy)) {
     heading = bearingDegrees(previous.lat, previous.lng, fix.lat, fix.lng);
   }
-  const moving = speed > 0.9 || jump > Math.max(accuracy, gpsFilter.accuracy) * 1.8 + 5;
+  const moving = speed > 0.9 || Boolean(motion) || jumped;
+
+  const carried = confirmed && distanceMeters(confirmed.lat, confirmed.lng, fix.lat, fix.lng) > Math.max(accuracy * 1.5, 6)
+    && jump > distanceMeters(gpsFilter.lat, gpsFilter.lng, confirmed.lat, confirmed.lng);
+  if (confirmed && carried && !reported) {
+    gpsFilter.track = [confirmed, sample];
+    return followGpsFix(fix, accuracy, time, elapsed, jump, distanceMeters(confirmed.lat, confirmed.lng, fix.lat, fix.lng) / Math.max(0.5, (time - confirmed.time) / 1000), bearingDegrees(confirmed.lat, confirmed.lng, fix.lat, fix.lng), false);
+  }
+  if (confirmed && !(reported > 0.9)) {
+    seedGpsFilter(fix, accuracy, time);
+    if (distanceMeters(confirmed.lat, confirmed.lng, fix.lat, fix.lng) <= reach) {
+      gpsFilter.samples.unshift(confirmed);
+      gpsFilter.track.unshift(confirmed);
+      const center = weightedGpsCenter(gpsFilter.samples);
+      Object.assign(gpsFilter, { lat: center.lat, lng: center.lng, accuracy: center.accuracy, variance: center.accuracy ** 2 });
+      return { ...fix, lat: center.lat, lng: center.lng, accuracy: center.accuracy };
+    }
+    return { ...fix, accuracy };
+  }
 
   if (!moving) {
-    gpsFilter.samples = gpsFilter.samples.filter((sample) => time - sample.time < 20000);
-    gpsFilter.samples.push({ lat: fix.lat, lng: fix.lng, accuracy, time });
-    if (gpsFilter.samples.length > 20) gpsFilter.samples.shift();
+    if (wasMoving) {
+      gpsFilter.samples = [];
+      gpsFilter.track = [sample];
+    }
+    gpsFilter.samples = gpsFilter.samples.filter((item) => time - item.time < 60000);
+    gpsFilter.samples.push(sample);
+    if (gpsFilter.samples.length > 60) gpsFilter.samples.shift();
+    // Slow drift: forget older readings once the newest ones sit clearly elsewhere.
+    if (gpsFilter.samples.length >= 10) {
+      const fresh = weightedGpsCenter(gpsFilter.samples.slice(-4));
+      const older = weightedGpsCenter(gpsFilter.samples.slice(0, -4));
+      const shift = distanceMeters(fresh.lat, fresh.lng, older.lat, older.lng);
+      if (shift > Math.max(5, Math.min(fresh.accuracy, older.accuracy) * 1.2, older.spread * 2.2)) {
+        gpsFilter.samples = gpsFilter.samples.slice(-4);
+      }
+    }
     const center = weightedGpsCenter(gpsFilter.samples);
+    gpsFilter.doppler = false;
     Object.assign(gpsFilter, {
       lat: center.lat,
       lng: center.lng,
@@ -1572,20 +1670,37 @@ function filterGpsFix(fix, time) {
       variance: center.accuracy * center.accuracy,
       time,
       speed: 0,
+      moving: false,
     });
     return { ...fix, lat: center.lat, lng: center.lng, accuracy: center.accuracy, speed: reported ?? 0 };
   }
+  return followGpsFix(fix, accuracy, time, elapsed, jump, speed, heading, doppler);
+}
 
+function followGpsFix(fix, accuracy, time, elapsed, jump, speed, heading, doppler) {
   gpsFilter.samples = [{ lat: fix.lat, lng: fix.lng, accuracy, time }];
   const dt = Math.max(elapsed, 0.2);
-  if (gpsFilter.speed > 0.9 && gpsFilter.heading != null) {
-    const predicted = moveGpsPoint(gpsFilter.lat, gpsFilter.lng, gpsFilter.heading, gpsFilter.speed * Math.min(dt, 3));
+  let drift = Math.max(speed, 2) * 0.8 + 2;
+  if (gpsFilter.speed > 0.7 && gpsFilter.heading != null) {
+    let course = gpsFilter.heading;
+    let pace = gpsFilter.speed;
+    if (doppler && gpsFilter.doppler && dt <= 3) {
+      // Average the measured velocity across the interval, which follows curves and braking.
+      const turn = angleDelta(gpsFilter.heading, heading);
+      course = (gpsFilter.heading + turn / 2 + 360) % 360;
+      pace = (gpsFilter.speed + speed) / 2;
+      drift = 1 + pace * 0.08 + Math.abs(turn) / 30 + Math.abs(speed - gpsFilter.speed) * 0.5;
+    }
+    const predicted = moveGpsPoint(gpsFilter.lat, gpsFilter.lng, course, pace * Math.min(dt, 3));
     gpsFilter.lat = predicted.lat;
     gpsFilter.lng = predicted.lng;
   }
-  const drift = Math.max(speed, 2) * 0.8 + 2;
-  gpsFilter.variance += dt * drift * drift + (gpsFilter.speed > 0.9 ? 0 : jump * jump * 0.25);
-  const gain = gpsFilter.variance / (gpsFilter.variance + accuracy * accuracy);
+  const miss = distanceMeters(gpsFilter.lat, gpsFilter.lng, fix.lat, fix.lng);
+  if (miss > accuracy * 3 + 5) drift = Math.max(drift, miss / Math.sqrt(dt));
+  gpsFilter.variance += dt * drift * drift + (gpsFilter.speed > 0.7 ? 0 : jump * jump);
+  const gain = Math.max(0.15, gpsFilter.variance / (gpsFilter.variance + accuracy * accuracy));
+  gpsFilter.doppler = doppler;
+  gpsFilter.moving = true;
   gpsFilter.lat += gain * (fix.lat - gpsFilter.lat);
   gpsFilter.lng += gain * (fix.lng - gpsFilter.lng);
   gpsFilter.variance = (1 - gain) * gpsFilter.variance;
@@ -1600,11 +1715,14 @@ function handleGpsPosition(position) {
   if (state.sim.active) return;
   const { latitude, longitude, accuracy, heading, speed } = position.coords;
   if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) return;
-  const time = position.timestamp || Date.now();
-  gpsLastSeen = Date.now();
+  const now = Date.now();
+  // Some browsers report timestamps on a different clock.
+  const time = position.timestamp && Math.abs(now - position.timestamp) < 60000 ? position.timestamp : now;
+  gpsLastSeen = now;
   if (gpsFilter.lat != null && time <= gpsFilter.time) return;
   const fix = filterGpsFix({ lat: latitude, lng: longitude, accuracy, heading, speed }, time);
   if (!fix) return;
+  gpsFilter.received = performance.now() - clamp(now - time, 0, 1000);
   measureTravelSpeed({ lat: latitude, lng: longitude, accuracy, speed }, time);
   applyGpsFix(fix);
 }
@@ -1652,13 +1770,13 @@ function startGps() {
   }, 5000);
 }
 
-async function preciseGpsFix({ target = 10, wait = 8000 } = {}) {
+async function preciseGpsFix({ target = 10, wait = 8000, samples = 3, patience = 4000 } = {}) {
   if (state.sim.active || !("geolocation" in navigator) || !window.isSecureContext) return state.gps;
   if (gpsErrorKey === "gps.denied") return state.gps;
   const settled = () => {
     if (!state.gps || gpsFilter.lat == null || Date.now() - gpsFilter.time > 4000) return false;
     if (gpsFilter.speed > 0.9) return state.gps.accuracy <= Math.max(target, 15);
-    return state.gps.accuracy <= target && gpsFilter.samples.length >= 3;
+    return state.gps.accuracy <= target && gpsFilter.samples.length >= samples;
   };
   if (settled()) return state.gps;
   const started = Date.now();
@@ -1677,7 +1795,7 @@ async function preciseGpsFix({ target = 10, wait = 8000 } = {}) {
         best = state.gps.accuracy;
         improvedAt = Date.now();
       }
-      if (gpsFilter.samples.length >= 5 && Date.now() - improvedAt > 3000 && Date.now() - started > 4000) break;
+      if (gpsFilter.samples.length >= Math.max(5, samples) && Date.now() - improvedAt > 3000 && Date.now() - started > patience) break;
     }
   } finally {
     clearInterval(timer);
@@ -2359,6 +2477,7 @@ function setRouteStart(start, { refetch = true } = {}) {
 }
 
 function clearRouteLine({ keepControls = false } = {}) {
+  clearTurnHighlight();
   if (routeLine) {
     routeLine.remove();
     routeLine = null;
@@ -2852,12 +2971,13 @@ function showFullRouteLine() {
 
 function styleRouteLine() {
   if (!routeLine || !routeCasing || !routeHalo || !routeShine) return;
+  const grow = turnZoom.close ? 1.3 : 1;
   const style = state.nav.active
     ? {
-      halo: { color: "#ffffff", weight: 21, opacity: 0.95 },
-      casing: { color: "#0b6b34", weight: 17, opacity: 1 },
-      line: { color: "#1fbf5a", weight: 12, opacity: 1 },
-      shine: { color: "#8ef0ad", weight: 3, opacity: 0.55 },
+      halo: { color: "#ffffff", weight: 21 * grow, opacity: 0.95 },
+      casing: { color: "#0b6b34", weight: 17 * grow, opacity: 1 },
+      line: { color: "#1fbf5a", weight: 12 * grow, opacity: 1 },
+      shine: { color: "#8ef0ad", weight: 3 * grow, opacity: 0.55 },
     }
     : {
       halo: { color: "#ffffff", weight: 14, opacity: 0.95 },
@@ -3458,7 +3578,7 @@ function bufferClosure(points, width = 24) {
 }
 
 function renderAvoidList() {
-  for (const list of [els.avoidList, closureUi.list]) renderClosureItems(list);
+  renderClosureItems(closureUi.list);
 }
 
 function renderClosureItems(list) {
@@ -3554,11 +3674,9 @@ function showClosureToast(text) {
 
 function syncClosureUi() {
   const on = Boolean(state.closing);
-  els.avoidCurrent.setAttribute("aria-pressed", on ? "true" : "false");
   els.avoidDrawActions.hidden = !on;
   closureUi.open.hidden = on;
   document.getElementById("map").classList.toggle("map-crosshair", on || Boolean(state.armed));
-  if (els.avoidHint) els.avoidHint.textContent = t("avoid.hint");
   if (document.body.classList.contains("closing-street") !== on) {
     document.body.classList.toggle("closing-street", on);
     if (on) map.doubleClickZoom.disable();
@@ -3585,7 +3703,7 @@ function startClosureMark(label = "") {
   closureUi.legs = [];
   closureUi.busy = false;
   closureUi.toast.hidden = true;
-  closureLabel = String(label || els.avoidSearch.value || "").trim();
+  closureLabel = String(label || "").trim();
   map.closePopup();
   document.activeElement?.blur?.();
   if (state.nav.active) {
@@ -3754,8 +3872,6 @@ async function saveClosure(points, label) {
   state.settings.closures.push(closure);
   persist();
   cancelClosureMark();
-  els.avoidSearch.value = "";
-  els.avoidResults.replaceChildren();
   renderAvoidList();
   drawClosures();
   const reroutes = Boolean(state.destination && routeOrigin());
@@ -3958,53 +4074,6 @@ function routeUsesAvoidedStreet(route) {
   return routeHitsClosure(route);
 }
 
-async function searchAvoidStreets(query) {
-  const trimmed = query.trim();
-  if (trimmed.length < 2) {
-    els.avoidResults.replaceChildren();
-    return [];
-  }
-  if (avoidSearchAbort) avoidSearchAbort.abort();
-  avoidSearchAbort = new AbortController();
-  setSearchStatus(t("avoid.searching"));
-  const anchor = routeAnchor();
-  let url = `https://photon.komoot.io/api/?q=${encodeURIComponent(trimmed)}&limit=6`;
-  if (anchor) url += `&lat=${anchor.lat}&lon=${anchor.lng}`;
-  const response = await fetch(url, { signal: avoidSearchAbort.signal });
-  if (!response.ok) throw new Error("street search failed");
-  const data = await response.json();
-  const results = (data.features || []).map((feature) => {
-    const props = feature.properties || {};
-    const [lng, lat] = feature.geometry.coordinates;
-    const name = props.name || props.street || "";
-    const streetLike = props.osm_key === "highway" || props.type === "street" || (!props.housenumber && Boolean(name));
-    return {
-      name,
-      title: name,
-      subtitle: [props.city || props.locality || props.district, props.state, props.country].filter(Boolean).join(", "),
-      lat,
-      lng,
-      streetLike,
-    };
-  }).filter((item) => item.streetLike && item.name && Number.isFinite(item.lat) && Number.isFinite(item.lng));
-  els.avoidResults.replaceChildren();
-  for (const result of results) {
-    const item = document.createElement("li");
-    const button = document.createElement("button");
-    button.type = "button";
-    const title = document.createElement("strong");
-    title.textContent = result.title;
-    const subtitle = document.createElement("span");
-    subtitle.textContent = result.subtitle || t("search.address");
-    button.append(title, subtitle);
-    button.addEventListener("click", () => addAvoidStreet(result));
-    item.append(button);
-    els.avoidResults.append(item);
-  }
-  setSearchStatus(results.length ? t("search.found", { n: results.length }) : t("avoid.none"));
-  return results;
-}
-
 function recalculateForAvoid() {
   if (state.nav.route) lastAvoidRoute = state.nav.route;
   if (!state.nav.active) {
@@ -4057,7 +4126,7 @@ async function lookupCurrentStreet() {
 
 async function avoidThisStreet() {
   if (!state.nav.active) {
-    startClosureMark(els.avoidSearch.value.trim());
+    startClosureMark();
     return;
   }
   const points = routeStretchAhead(150);
@@ -4066,44 +4135,6 @@ async function avoidThisStreet() {
     return;
   }
   saveClosure(points, currentRouteStreet());
-}
-
-function addAvoidStreet(street) {
-  const name = String(street?.name || "").trim();
-  if (!name) {
-    setSearchStatus(t("avoid.needName"));
-    return;
-  }
-  els.avoidSearch.value = name;
-  els.avoidResults.replaceChildren();
-  startClosureMark(name);
-  if (Number.isFinite(Number(street.lat)) && Number.isFinite(Number(street.lng))) {
-    map.setView([Number(street.lat), Number(street.lng)], Math.max(map.getZoom(), 16));
-  }
-}
-
-async function addAvoidStreetFromInput() {
-  const typed = els.avoidSearch.value.trim();
-  if (typed.length < 2) {
-    startClosureMark();
-    return;
-  }
-  const first = els.avoidResults.querySelector("button");
-  if (first) {
-    first.click();
-    return;
-  }
-  try {
-    const results = await searchAvoidStreets(typed);
-    if (!results.length) {
-      startClosureMark(typed);
-      return;
-    }
-    addAvoidStreet(results[0]);
-  } catch (error) {
-    if (error.name === "AbortError") return;
-    startClosureMark(typed);
-  }
 }
 
 async function fetchRoute({ previewOnly = true } = {}) {
@@ -4326,15 +4357,173 @@ function fitRotatedRoute(route) {
   map.setView(map.unproject(rotatePoint(mid.x, mid.y, mapTurn.heading), 0), zoom, { animate: false });
 }
 
+const TURN_ZOOM_BOOST = 1.25;
+
+function routeTurns(route) {
+  if (route.turnPoints) return route.turnPoints;
+  const total = route.cum[route.cum.length - 1] || 0;
+  route.turnPoints = (route.steps || []).filter((step) => {
+    if (step.type === "depart" || step.type === "arrive" || step.turn === "arrive") return false;
+    if (["left", "right", "uturn"].includes(step.turn)) return true;
+    // Roundabouts, forks and ramps can be described without a direction.
+    const a = pointAlongRoute(route, Math.max(0, step.along - 25));
+    const m = pointAlongRoute(route, step.along);
+    const b = pointAlongRoute(route, Math.min(total, step.along + 25));
+    if (distanceMeters(a.lat, a.lng, m.lat, m.lng) < 5 || distanceMeters(m.lat, m.lng, b.lat, b.lng) < 5) return false;
+    return Math.abs(angleDelta(bearingDegrees(a.lat, a.lng, m.lat, m.lng), bearingDegrees(m.lat, m.lng, b.lat, b.lng))) > 30;
+  }).map((step) => step.along);
+  return route.turnPoints;
+}
+
+// Paint the upcoming turn white while the map is zoomed in on it.
+function clearTurnHighlight() {
+  turnZoom.highlight?.remove();
+  turnZoom.highlight = null;
+}
+
+function drawTurnHighlight(route, along) {
+  if (!turnZoom.close || !state.nav.active || !routeLine || !route || !Number.isFinite(along)) {
+    clearTurnHighlight();
+    return;
+  }
+  const foot = state.settings.mode === "foot";
+  const before = foot ? 10 : 35;
+  const after = foot ? 8 : 25;
+  const turns = routeTurns(route);
+  const index = turns.findIndex((at) => at > along - 3);
+  const at = turns[index];
+  if (at == null || at - along > turnZoom.lead) {
+    clearTurnHighlight();
+    return;
+  }
+  const total = route.cum[route.cum.length - 1];
+  const from = Math.max(0, along, at - before, index > 0 ? (turns[index - 1] + at) / 2 : 0);
+  const to = Math.min(total, at + after, index < turns.length - 1 ? (at + turns[index + 1]) / 2 : total);
+  const coords = sliceLine(route, from, to).map((point) => [point.lat, point.lng]);
+  if (!turnZoom.highlight) {
+    const options = { pane: "routePane", lineCap: "butt", lineJoin: "round", smoothFactor: 0.5, interactive: false, opacity: 1 };
+    turnZoom.highlight = L.featureGroup([
+      L.polyline(coords, { ...options, color: "#0b4d26", weight: 17 * 1.3 }),
+      L.polyline(coords, { ...options, color: "#ffffff", weight: 12 * 1.3, className: "turn-highlight" }),
+    ]).addTo(map);
+    turnZoom.highlight.bringToFront();
+    return;
+  }
+  turnZoom.highlight.eachLayer((layer) => layer.setLatLngs(coords));
+}
+
+function setTurnFocus(close) {
+  if (!close) clearTurnHighlight();
+  if (turnZoom.close === close) return;
+  turnZoom.close = close;
+  styleRouteLine();
+}
+
+function planTurnZoom(route, lat, lng) {
+  const base = navZoom();
+  const foot = state.settings.mode === "foot";
+  const motion = foot ? walkMotion : carMotion;
+  const along = motion.route === route && motion.along != null ? motion.along : nearestOnRoute(lat, lng, route.coords, route.cum).along;
+  const speed = Number(state.gps?.speed) || 0;
+  const wanted = foot ? 40 : clamp(speed * 12, 150, 400);
+  // Hold the lead distance so slowing down near a turn does not zoom back out.
+  turnZoom.lead = turnZoom.close ? Math.max(turnZoom.lead, wanted) : wanted;
+  const after = foot ? 8 : 25;
+  const turns = routeTurns(route);
+  const passed = turns.some((at) => at <= along && along - at < after);
+  const next = turns.find((at) => at > along && at - along <= turnZoom.lead);
+  if (!passed && next == null) {
+    setTurnFocus(false);
+    turnZoom.target = base;
+    turnZoom.shiftTarget = 0;
+    return;
+  }
+  setTurnFocus(true);
+  const gap = passed ? 0 : next - along;
+  const height = mapTurn.stage.clientHeight || map.getSize().y;
+  // Keep the upcoming turn on screen while closing in on it.
+  const room = Math.max(60, height * 0.62);
+  const metersAtZero = (40075016 * Math.cos((lat * Math.PI) / 180)) / 256;
+  const fit = Math.log2((metersAtZero * room) / Math.max(10, gap + (foot ? 6 : 15)));
+  turnZoom.target = clamp(fit, base + 0.4, base + TURN_ZOOM_BOOST);
+  turnZoom.shiftTarget = passed ? 0.1 : 0.22;
+}
+
+function turnZoomCenter() {
+  const [lat, lng] = turnZoom.center;
+  if (turnZoom.shift < 0.001 || !mapTurn.on) return L.latLng(lat, lng);
+  const metersPerPixel = (40075016 * Math.cos((lat * Math.PI) / 180)) / 2 ** (turnZoom.zoom + 8);
+  const ahead = moveGpsPoint(lat, lng, mapTurn.heading, turnZoom.shift * mapTurn.stage.clientHeight * metersPerPixel);
+  return L.latLng(ahead.lat, ahead.lng);
+}
+
+function settleTurnZoom() {
+  cancelAnimationFrame(turnZoom.frame);
+  turnZoom.frame = 0;
+  if (!turnZoom.live) return;
+  turnZoom.live = false;
+  map._resetView(map.getCenter(), map.getZoom());
+}
+
+function resetTurnZoom() {
+  settleTurnZoom();
+  Object.assign(turnZoom, { zoom: navZoom(), target: navZoom(), center: null, shift: 0, shiftTarget: 0, lead: 0 });
+  setTurnFocus(false);
+}
+
+function stepTurnZoom(now) {
+  turnZoom.frame = 0;
+  if (!state.nav.active || !state.nav.follow || mapTouch.held || !turnZoom.center) {
+    settleTurnZoom();
+    return;
+  }
+  const elapsed = clamp(now - turnZoom.last, 0, 100);
+  turnZoom.last = now;
+  const ease = 1 - Math.exp(-elapsed / (turnZoom.target >= turnZoom.zoom ? 450 : 700));
+  turnZoom.zoom += (turnZoom.target - turnZoom.zoom) * ease;
+  turnZoom.shift += (turnZoom.shiftTarget - turnZoom.shift) * ease;
+  const done = Math.abs(turnZoom.target - turnZoom.zoom) < 0.01 && Math.abs(turnZoom.shiftTarget - turnZoom.shift) < 0.002;
+  if (done) {
+    turnZoom.zoom = turnZoom.target;
+    turnZoom.shift = turnZoom.shiftTarget;
+  }
+  map._move(turnZoomCenter(), turnZoom.zoom, { pinch: true, round: false });
+  if (done) settleTurnZoom();
+  else turnZoom.frame = requestAnimationFrame(stepTurnZoom);
+}
+
+function followWithTurnZoom(route, lat, lng) {
+  planTurnZoom(route, lat, lng);
+  const motion = state.settings.mode === "foot" ? walkMotion : carMotion;
+  if (motion.route === route) drawTurnHighlight(route, motion.along);
+  turnZoom.center = [lat, lng];
+  if (Math.abs(map.getZoom() - turnZoom.zoom) > 0.01) turnZoom.zoom = clamp(map.getZoom(), navZoom() - 2, navZoom() + TURN_ZOOM_BOOST);
+  if (turnZoom.frame) return;
+  if (Math.abs(turnZoom.target - turnZoom.zoom) < 0.01 && Math.abs(turnZoom.shiftTarget - turnZoom.shift) < 0.002) {
+    map.setView(turnZoomCenter(), turnZoom.zoom, { animate: false });
+    return;
+  }
+  map._stop();
+  map._moveStart(true, false);
+  turnZoom.live = true;
+  turnZoom.last = performance.now();
+  turnZoom.frame = requestAnimationFrame(stepTurnZoom);
+}
+
 function keepRouteInView(lat, lng, animate = false) {
   if (!state.nav.active || !state.nav.follow || mapTouch.held) return;
   if (!Number.isFinite(lat) || !Number.isFinite(lng)) return;
   if (!state.gps && state.nav.route) return;
   alignMapWithRoute(lat, lng);
   let center = [lat, lng];
-  let zoom = Math.max(map.getZoom(), navZoom());
+  let zoom = navZoom();
   const route = state.nav.route;
   const offRoute = state.nav.phase === "OFF_ROUTE" || state.nav.phase === "RECALCULATING" || Boolean(state.sim.offset);
+  if (route?.coords?.length > 1 && !offRoute) {
+    followWithTurnZoom(route, lat, lng);
+    return;
+  }
+  resetTurnZoom();
   if (route?.coords?.length && offRoute) {
     const proj = nearestOnRoute(lat, lng, route.coords, route.cum);
     if (proj.distance > 20) {
@@ -4380,12 +4569,14 @@ function resumeFollow() {
     return;
   }
   const vehicle = vehiclePosition() || state.gps;
+  resetTurnZoom();
   map.setView([vehicle.lat, vehicle.lng], navZoom(), { animate: false });
   keepRouteInView(vehicle.lat, vehicle.lng, false);
 }
 
 function setFollow(on) {
   state.nav.follow = on;
+  if (!on) settleTurnZoom();
   if (on) clearTimeout(followResumeTimer);
   else scheduleFollowResume();
   const free = state.nav.active && !on;
@@ -4403,8 +4594,10 @@ function pauseFollow() {
 function setNavLayout(on) {
   if (document.body.classList.contains("navigating") === on) return;
   document.body.classList.toggle("navigating", on);
+  map.options.zoomSnap = on ? 0 : 1;
   if (!on) {
     if (state.closing) cancelClosureMark();
+    resetTurnZoom();
     resetMapHeading();
     setFollow(true);
   }
@@ -4630,6 +4823,7 @@ function carGlyphHtml(heading) {
 }
 
 function setCarPose(lat, lng, heading) {
+  drawTurnHighlight(carMotion.route, carMotion.along);
   carMotion.lat = lat;
   carMotion.lng = lng;
   carMotion.heading = heading;
@@ -4652,9 +4846,43 @@ function setCarPose(lat, lng, heading) {
   followDrivingView(lat, lng);
 }
 
+// Keep the car moving along the route between GPS fixes so it does not trail the driver.
+function coastDrivingCar(route, fixAlong, speed) {
+  const total = route.cum[route.cum.length - 1];
+  const fix = state.gps;
+  if (carMotion.fix === fix && carMotion.route === route && carMotion.frame) return;
+  stopCarMotion();
+  carMotion.fix = fix;
+  const started = performance.now();
+  const received = gpsFilter.received;
+  const expected = (now) => Math.min(total, fixAlong + speed * clamp((now - received) / 1000, 0, 1.5));
+  let error = carMotion.along - expected(started);
+  if (Math.abs(error) > Math.max(60, speed * 4)) error = 0;
+  const step = (now) => {
+    const blend = Math.min(1, Math.max(0, (now - started) / 600));
+    let along = expected(now) + error * (1 - blend);
+    if (along < carMotion.along && carMotion.along - along < Math.max(8, speed)) along = carMotion.along;
+    const point = pointAlongRoute(route, along);
+    carMotion.along = along;
+    setCarPose(point.lat, point.lng, point.heading);
+    trimDrivenRoute(route, along);
+    const done = blend >= 1 && (now - received >= 1500 || along >= total);
+    carMotion.frame = !done && state.nav.active && state.nav.route === route ? requestAnimationFrame(step) : 0;
+  };
+  carMotion.frame = requestAnimationFrame(step);
+}
+
 function animateDrivingCar(route, targetAlong, lat, lng, heading) {
   const duration = 460;
   const onRoute = route && Number.isFinite(targetAlong) && carMotion.route === route && carMotion.along != null;
+  if (onRoute && !state.sim.active && gpsFilter.doppler && state.gps?.speed > 2 && performance.now() - gpsFilter.received < 1500) {
+    coastDrivingCar(route, targetAlong, state.gps.speed);
+    return;
+  }
+  if (onRoute && !state.sim.active && targetAlong < carMotion.along && carMotion.along - targetAlong < 20) {
+    stopCarMotion();
+    return;
+  }
   if (!onRoute) {
     stopCarMotion();
     carMotion.route = route || null;
@@ -4699,6 +4927,7 @@ function walkGlyphHtml(heading) {
 }
 
 function setWalkPose(lat, lng, heading) {
+  drawTurnHighlight(walkMotion.route, walkMotion.along);
   walkMotion.lat = lat;
   walkMotion.lng = lng;
   walkMotion.heading = heading;
@@ -5281,7 +5510,6 @@ function refreshLanguageUi() {
   renderList();
   renderStatus();
   renderAvoidList();
-  if (els.avoidCurrent) els.avoidCurrent.textContent = t("avoid.current");
   if (els.avoidClosed) els.avoidClosed.textContent = t("avoid.closed");
   syncClosureUi();
   drawClosures();
@@ -5318,27 +5546,6 @@ els.addressSearch.addEventListener("keydown", (event) => {
   submitSearchField(els.addressSearch, els.searchResults, (place) => selectDestination(place));
 });
 
-els.avoidSearch.addEventListener("input", () => {
-  clearTimeout(avoidSearchTimer);
-  avoidSearchTimer = setTimeout(() => {
-    searchAvoidStreets(els.avoidSearch.value).catch((error) => {
-      if (error.name === "AbortError") return;
-      setSearchStatus(t("avoid.failed"));
-    });
-  }, 320);
-});
-
-els.avoidSearch.addEventListener("keydown", (event) => {
-  if (event.key !== "Enter") return;
-  event.preventDefault();
-  addAvoidStreetFromInput();
-});
-
-els.avoidAdd.addEventListener("click", () => addAvoidStreetFromInput());
-els.avoidCurrent.addEventListener("click", () => {
-  if (state.closing) finishClosureMark();
-  else startClosureMark(els.avoidSearch.value.trim());
-});
 els.avoidClosed.addEventListener("click", () => startClosureMark());
 closureUi.open.addEventListener("click", () => startClosureMark());
 closureUi.ahead.addEventListener("click", () => avoidThisStreet());
@@ -5469,9 +5676,15 @@ els.togglePin.addEventListener("click", () => {
 });
 
 els.useGps.addEventListener("click", async () => {
+  if (els.useGps.disabled) return;
   if (state.gps || !gpsErrorKey) {
     showFormMessage(t("gps.refining"), "");
-    await preciseGpsFix();
+    els.useGps.disabled = true;
+    try {
+      await preciseGpsFix({ target: 5, wait: 15000, samples: 10, patience: 8000 });
+    } finally {
+      els.useGps.disabled = false;
+    }
   }
   if (!state.gps) {
     showFormMessage(gpsMessage() || t("gps.waiting"), "");
