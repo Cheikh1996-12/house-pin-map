@@ -73,8 +73,6 @@ const els = {
   exportBtn: document.getElementById("export-btn"),
   importFile: document.getElementById("import-file"),
   addressSearch: document.getElementById("address-search"),
-  newAddress: document.getElementById("new-address"),
-  newAddressGo: document.getElementById("new-address-go"),
   startSearch: document.getElementById("start-search"),
   startResults: document.getElementById("start-results"),
   useGpsStart: document.getElementById("use-gps-start"),
@@ -128,6 +126,177 @@ const els = {
 
 const map = L.map("map", { zoomControl: false }).setView([20, 0], 2);
 L.control.zoom({ position: "topright" }).addTo(map);
+
+const mapTurn = {
+  stage: document.getElementById("map-stage"),
+  on: false,
+  heading: 0,
+  target: 0,
+  frame: 0,
+  last: 0,
+};
+mapTurn.stage.append(map._controlContainer);
+
+function rotatePoint(x, y, degrees) {
+  const rad = (degrees * Math.PI) / 180;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+  return L.point(x * cos - y * sin, x * sin + y * cos);
+}
+
+const plainMousePoint = map.mouseEventToContainerPoint.bind(map);
+map.mouseEventToContainerPoint = (event) => {
+  if (!mapTurn.on) return plainMousePoint(event);
+  const rect = mapTurn.stage.getBoundingClientRect();
+  const half = map.getSize().x / 2;
+  const local = rotatePoint(event.clientX - (rect.left + rect.width / 2), event.clientY - (rect.top + rect.height / 2), mapTurn.heading);
+  return L.point(local.x + half, local.y + half);
+};
+
+const mapDraggable = map.dragging._draggable;
+const mapTouch = { held: false, targets: new Set() };
+
+function releaseDetachedTouch(event) {
+  if (event.target.isConnected) return;
+  if (event.type === "touchmove") {
+    mapDraggable._onMove(event);
+    if (map.touchZoom?._zooming) map.touchZoom._onTouchMove(event);
+  } else {
+    if (L.Draggable._dragging === mapDraggable) mapDraggable.finishDrag();
+    if (map.touchZoom?._zooming) map.touchZoom._onTouchEnd();
+    endMapTouch(event);
+  }
+}
+
+function holdMap() {
+  mapTouch.held = true;
+  clearTimeout(followResumeTimer);
+  map._stop();
+  if (mapTurn.frame) {
+    cancelAnimationFrame(mapTurn.frame);
+    mapTurn.frame = 0;
+  }
+}
+
+function endMapTouch(event) {
+  if (event.touches?.length) return;
+  for (const target of mapTouch.targets) {
+    for (const type of ["touchmove", "touchend", "touchcancel"]) target.removeEventListener(type, releaseDetachedTouch);
+  }
+  mapTouch.targets.clear();
+  releaseMap();
+}
+
+function releaseMap() {
+  mapTouch.held = false;
+  if (state.nav.active && !state.nav.follow) scheduleFollowResume();
+}
+
+map.getContainer().addEventListener("touchstart", (event) => {
+  holdMap();
+  const target = event.target;
+  if (target !== map.getContainer() && !mapTouch.targets.has(target)) {
+    mapTouch.targets.add(target);
+    target.addEventListener("touchmove", releaseDetachedTouch, { passive: false });
+    target.addEventListener("touchend", releaseDetachedTouch);
+    target.addEventListener("touchcancel", releaseDetachedTouch);
+  }
+  if (event.touches.length > 1) pauseFollow();
+}, { capture: true, passive: true });
+document.addEventListener("touchend", endMapTouch);
+document.addEventListener("touchcancel", endMapTouch);
+mapDraggable.on("down", holdMap);
+window.addEventListener("mouseup", () => { if (mapTouch.held && !mapTouch.targets.size) releaseMap(); });
+window.addEventListener("blur", () => endMapTouch({}));
+window.addEventListener("touchend", (event) => { if (mapTouch.held) endMapTouch(event); }, true);
+map.getContainer().addEventListener("wheel", () => pauseFollow(), { passive: true });
+mapDraggable.on("dragstart", () => {
+  mapDraggable._startPos = L.DomUtil.getPosition(mapDraggable._element);
+});
+
+mapDraggable.on("predrag", (event) => {
+  if (!mapTurn.on || !event.originalEvent) return;
+  const source = event.originalEvent.touches?.[0] || event.originalEvent;
+  const delta = rotatePoint(source.clientX - mapDraggable._startPoint.x, source.clientY - mapDraggable._startPoint.y, mapTurn.heading);
+  mapDraggable._newPos = mapDraggable._startPos.add(delta);
+});
+
+function sizeRotatedMap() {
+  if (!mapTurn.on) return;
+  const width = mapTurn.stage.clientWidth;
+  const height = mapTurn.stage.clientHeight;
+  if (!width || !height) return;
+  const side = Math.ceil(Math.hypot(width, height)) + 4;
+  const style = map.getContainer().style;
+  style.width = `${side}px`;
+  style.height = `${side}px`;
+  style.left = `${(width - side) / 2}px`;
+  style.top = `${(height - side) / 2}px`;
+}
+
+const plainInvalidateSize = map.invalidateSize.bind(map);
+map.invalidateSize = (options) => {
+  sizeRotatedMap();
+  return plainInvalidateSize(options);
+};
+if (window.ResizeObserver) new ResizeObserver(() => { if (mapTurn.on) map.invalidateSize(); }).observe(mapTurn.stage);
+
+function angleDelta(from, to) {
+  return ((to - from + 540) % 360) - 180;
+}
+
+function paintMapHeading(heading) {
+  mapTurn.heading = (heading + 360) % 360;
+  mapTurn.stage.style.setProperty("--map-heading", `${mapTurn.heading.toFixed(2)}deg`);
+}
+
+function stepMapHeading(now) {
+  mapTurn.frame = 0;
+  if (!mapTurn.on) return;
+  const elapsed = Math.min(100, Math.max(0, now - mapTurn.last));
+  mapTurn.last = now;
+  const delta = angleDelta(mapTurn.heading, mapTurn.target);
+  if (Math.abs(delta) < 0.2) {
+    paintMapHeading(mapTurn.target);
+    return;
+  }
+  paintMapHeading(mapTurn.heading + delta * (1 - Math.exp(-elapsed / 220)));
+  mapTurn.frame = requestAnimationFrame(stepMapHeading);
+}
+
+function setMapHeading(heading, instant = false) {
+  if (!Number.isFinite(heading)) return;
+  mapTurn.target = (heading + 360) % 360;
+  if (!mapTurn.on) {
+    mapTurn.on = true;
+    mapTurn.stage.classList.add("rotated");
+    paintMapHeading(mapTurn.target);
+    map.invalidateSize({ animate: false });
+    return;
+  }
+  if (instant) {
+    cancelAnimationFrame(mapTurn.frame);
+    mapTurn.frame = 0;
+    paintMapHeading(mapTurn.target);
+    return;
+  }
+  if (!mapTurn.frame && Math.abs(angleDelta(mapTurn.heading, mapTurn.target)) >= 0.2) {
+    mapTurn.last = performance.now();
+    mapTurn.frame = requestAnimationFrame(stepMapHeading);
+  }
+}
+
+function resetMapHeading() {
+  if (!mapTurn.on) return;
+  cancelAnimationFrame(mapTurn.frame);
+  Object.assign(mapTurn, { on: false, heading: 0, target: 0, frame: 0, overview: null });
+  mapTurn.stage.classList.remove("rotated");
+  mapTurn.stage.style.removeProperty("--map-heading");
+  const style = map.getContainer().style;
+  style.width = style.height = style.left = style.top = "";
+  map.invalidateSize({ animate: false });
+}
+
 map.createPane("addressPane").style.zIndex = 410;
 map.createPane("routePane").style.zIndex = 450;
 L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
@@ -147,12 +316,41 @@ let routeLine = null;
 let routeCasing = null;
 let routeHalo = null;
 let routeShine = null;
+const speedUi = {
+  panel: document.getElementById("speed-panel"),
+  sign: document.getElementById("speed-sign"),
+  value: document.getElementById("speed-limit-value"),
+  unit: document.getElementById("speed-limit-unit"),
+  meter: document.getElementById("speedometer"),
+  meterValue: document.getElementById("speedometer-value"),
+  meterUnit: document.getElementById("speedometer-unit"),
+  list: document.getElementById("route-speeds-list"),
+  box: document.getElementById("route-speeds"),
+  title: document.getElementById("route-speeds-title"),
+  toggle: document.getElementById("speed-toggle"),
+};
+map.createPane("speedPane").style.zIndex = 620;
+map.getPane("speedPane").style.pointerEvents = "none";
+const speedLayer = L.layerGroup().addTo(map);
+const speedTiles = new Map();
+const speedState = { enabled: true, timer: 0, request: 0, listedRoute: null, listedKey: "", panelKey: "", streets: [], retryAt: 0, limit: null };
+const addrPin = {
+  box: document.getElementById("address-pin"),
+  found: document.getElementById("address-pin-found"),
+  form: document.getElementById("address-pin-form"),
+  label: document.getElementById("address-pin-label"),
+  input: document.getElementById("address-pin-input"),
+  save: document.getElementById("address-pin-save"),
+  status: document.getElementById("address-pin-status"),
+  field: document.getElementById("place-address"),
+  nav: document.getElementById("nav-pin"),
+  editingId: null,
+  busy: false,
+  key: "",
+};
+const travelSpeed = { mps: null, at: 0, samples: [], timer: 0 };
 let turnSignMarker = null;
 let routeControlMarkers = [];
-let routeControlRequest = 0;
-let cityControlMarkers = [];
-let cityControls = null;
-let cityControlsPromise = null;
 let visibleAddressMarkers = [];
 let visibleAddressRequest = 0;
 let startSearchTimer = null;
@@ -166,6 +364,19 @@ let closureDraft = [];
 let closureLabel = "";
 let closureDraftLayer = null;
 let closureLayer = null;
+const closureUi = {
+  open: document.getElementById("closure-open"),
+  status: document.getElementById("closure-status"),
+  undo: document.getElementById("closure-undo"),
+  ahead: document.getElementById("closure-ahead"),
+  list: document.getElementById("closure-list"),
+  toast: document.getElementById("closure-toast"),
+  legs: [],
+  toastTimer: 0,
+  busy: false,
+};
+map.createPane("closurePane").style.zIndex = 460;
+map.getPane("closurePane").style.pointerEvents = "none";
 
 function distanceMeters(lat1, lng1, lat2, lng2) {
   const R = 6371000;
@@ -177,10 +388,28 @@ function distanceMeters(lat1, lng1, lat2, lng2) {
   return 2 * R * Math.asin(Math.min(1, Math.sqrt(a)));
 }
 
-function formatDistance(meters) {
+const METERS_PER_MILE = 1609.344;
+
+function milesValue(meters) {
+  const miles = Math.max(0, meters) / METERS_PER_MILE;
+  if (miles < 0.0005) return "0";
+  if (miles < 0.0095) return miles.toFixed(3);
+  if (miles < 0.095) return miles.toFixed(2);
+  return miles.toFixed(miles < 9.95 ? 1 : 0);
+}
+
+function preciseMiles(meters) {
+  return String(Number((Math.max(0, meters) / METERS_PER_MILE).toFixed(3)));
+}
+
+function formatDistance(meters, { precise = false } = {}) {
   if (meters == null || !Number.isFinite(meters)) return "—";
-  if (meters < 1000) return `${Math.round(meters)} ${t("unit.m")}`;
-  return `${(meters / 1000).toFixed(meters < 10000 ? 1 : 0)} ${t("unit.km")}`;
+  return `${precise ? preciseMiles(meters) : milesValue(meters)} ${t("unit.mi")}`;
+}
+
+function spokenDistance(meters) {
+  const value = Number(milesValue(meters));
+  return t(value === 1 ? "unit.mileSpoken" : "unit.milesSpoken", { n: value });
 }
 
 function gpsMessage() {
@@ -626,6 +855,7 @@ function load() {
     const radius = Number(data.settings && data.settings.defaultRadius);
     if (Number.isFinite(radius)) state.settings.defaultRadius = clamp(radius, 15, 200);
     if (typeof data.settings?.voice === "boolean") state.settings.voice = data.settings.voice;
+    if (typeof data.settings?.speeds === "boolean") state.settings.speeds = data.settings.speeds;
     if (data.settings?.mode === "foot" || data.settings?.mode === "driving") state.settings.mode = data.settings.mode;
     if (data.settings?.provider === "valhalla" || data.settings?.provider === "osrm" || data.settings?.provider === "mock") {
       state.settings.provider = data.settings.provider;
@@ -680,6 +910,7 @@ function normalizePlace(raw) {
   return {
     id,
     name,
+    address: String(raw.address || "").trim().slice(0, 160),
     pin,
     notes: String(raw.notes || "").trim().slice(0, 200),
     lat,
@@ -763,9 +994,10 @@ function fillForm(place) {
   els.saveBtn.textContent = t("form.update");
   els.cancelEdit.hidden = false;
   els.name.value = place.name;
+  addrPin.field.value = place.address || "";
   els.pin.value = place.pin;
   els.notes.value = place.notes || "";
-  els.radius.value = place.radius || "";
+  els.radius.value = place.radius ? Math.min(0.31, Math.max(0.006, Number(preciseMiles(place.radius)))) : "";
   setDraft(place.lat, place.lng);
   showFormMessage("");
   els.form.scrollIntoView({ block: "nearest" });
@@ -787,12 +1019,14 @@ function readForm() {
   }
   let radius = null;
   if (els.radius.value.trim()) {
-    radius = Number(els.radius.value);
-    if (!Number.isFinite(radius) || radius < 10 || radius > 500) {
+    const miles = Number(els.radius.value);
+    if (!Number.isFinite(miles) || miles < 0.006 || miles > 0.31) {
       return { error: t("form.badRadius") };
     }
+    radius = clamp(Math.round(miles * METERS_PER_MILE), 10, 500);
   }
-  return { value: { name, pin, notes, lat, lng, radius } };
+  const address = addrPin.field.value.trim().slice(0, 160);
+  return { value: { name, address, pin, notes, lat, lng, radius } };
 }
 
 function upsertPlace(value) {
@@ -889,6 +1123,7 @@ function renderList() {
   els.emptyState.hidden = state.places.length > 0;
   els.placeCount.textContent = state.places.length ? `(${state.places.length})` : "";
   els.placeList.replaceChildren();
+  renderAddressPin();
 
   const ordered = state.places.map((place) => ({
     place,
@@ -920,7 +1155,8 @@ function renderList() {
 
     const meta = document.createElement("p");
     meta.className = "place-meta";
-    const bits = [t("place.radius", { n: placeRadius(place) })];
+    const bits = [t("place.radius", { n: formatDistance(placeRadius(place), { precise: true }) })];
+    if (place.address && place.address !== place.name) bits.unshift(place.address);
     if (place.notes) bits.push(place.notes);
     meta.textContent = bits.join(" · ");
 
@@ -1010,7 +1246,7 @@ let arrivalSignature = "";
 
 function arrivalDetail(match) {
   const pos = effectivePosition();
-  return t("arrival.detail", { distance: formatDistance(match.distance), n: pos ? Math.round(pos.accuracy) : 0 });
+  return t("arrival.detail", { distance: formatDistance(match.distance), n: formatDistance(pos ? pos.accuracy : 0, { precise: true }) });
 }
 
 function renderArrival(matches) {
@@ -1140,7 +1376,7 @@ function renderStatus() {
     els.gpsStatus.innerHTML = "";
     const strong = document.createElement("strong");
     strong.textContent = quality;
-    els.gpsStatus.append(strong, document.createTextNode(` · ${t("gps.accurate", { n: accuracy })}`));
+    els.gpsStatus.append(strong, document.createTextNode(` · ${t("gps.accurate", { n: formatDistance(accuracy, { precise: true }) })}`));
   }
 
   if (!pos || !state.places.length) {
@@ -1156,7 +1392,7 @@ function renderStatus() {
   const blocked = blockedByAccuracy(pos);
   if (blocked.length) {
     const lead = blocked[0];
-    els.nearestStatus.textContent = t("status.nearWeak", { name: lead.place.name, distance: formatDistance(lead.distance), n: Math.round(pos.accuracy) });
+    els.nearestStatus.textContent = t("status.nearWeak", { name: lead.place.name, distance: formatDistance(lead.distance), n: formatDistance(pos.accuracy, { precise: true }) });
     return;
   }
   els.nearestStatus.textContent = t("status.nearest", { name: nearest.place.name, distance: formatDistance(nearest.distance) });
@@ -1228,12 +1464,13 @@ function applyGpsFix(fix) {
   if (state.destination && !state.nav.route && !state.nav.rerouting) {
     fetchRoute({ previewOnly: !state.nav.active });
   }
+  if (state.sim.active) setTravelSpeed(fix.speed);
   if (state.nav.active && startMarker) showStartMarker();
   if (state.nav.active && state.nav.follow) {
-    const driving = state.settings.mode !== "foot";
-    const followLat = driving && carMotion.lat != null ? carMotion.lat : ll[0];
-    const followLng = driving && carMotion.lng != null ? carMotion.lng : ll[1];
-    keepRouteInView(followLat, followLng, !driving);
+    const motion = state.settings.mode === "foot" ? walkMotion : carMotion;
+    const followLat = motion.lat != null ? motion.lat : ll[0];
+    const followLng = motion.lng != null ? motion.lng : ll[1];
+    keepRouteInView(followLat, followLng, false);
   }
   refreshPositionUi();
 }
@@ -1367,7 +1604,9 @@ function handleGpsPosition(position) {
   gpsLastSeen = Date.now();
   if (gpsFilter.lat != null && time <= gpsFilter.time) return;
   const fix = filterGpsFix({ lat: latitude, lng: longitude, accuracy, heading, speed }, time);
-  if (fix) applyGpsFix(fix);
+  if (!fix) return;
+  measureTravelSpeed({ lat: latitude, lng: longitude, accuracy, speed }, time);
+  applyGpsFix(fix);
 }
 
 function handleGpsError(error) {
@@ -1584,16 +1823,17 @@ function maneuverStreet(step) {
 function turnAnnouncement(step, meters) {
   const street = maneuverStreet(step);
   const distance = Math.max(0, Math.round(meters));
+  const spoken = spokenDistance(distance);
   const turn = step.turn || turnFromText(step.instructionEn || step.instruction);
   if (street && distance >= 15) {
-    if (turn === "left") return t("nav.speakLeft", { street, meters: distance });
-    if (turn === "right") return t("nav.speakRight", { street, meters: distance });
-    if (turn === "uturn") return t("nav.speakUturn", { street, meters: distance });
-    return t("nav.speakStraight", { street, meters: distance });
+    if (turn === "left") return t("nav.speakLeft", { street, distance: spoken });
+    if (turn === "right") return t("nav.speakRight", { street, distance: spoken });
+    if (turn === "uturn") return t("nav.speakUturn", { street, distance: spoken });
+    return t("nav.speakStraight", { street, distance: spoken });
   }
   if (street && turn === "left") return t("nav.speakLeftNow", { street });
   if (street && turn === "right") return t("nav.speakRightNow", { street });
-  if (distance >= 15) return t("nav.speakMeters", { instruction: step.instruction, meters: distance });
+  if (distance >= 15) return t("nav.speakMeters", { instruction: step.instruction, distance: spoken });
   return step.instruction;
 }
 
@@ -1682,16 +1922,24 @@ function renderSearchResults(results) {
 function localMatches(query) {
   const q = query.toLowerCase();
   return state.places
-    .filter((place) => place.name.toLowerCase().includes(q) || (place.notes || "").toLowerCase().includes(q))
+    .filter((place) => place.name.toLowerCase().includes(q) || (place.address || "").toLowerCase().includes(q)
+      || (place.notes || "").toLowerCase().includes(q) || placeMatchesAddress(place, query))
+    .sort((a, b) => Number(placeMatchesAddress(b, query)) - Number(placeMatchesAddress(a, query)))
     .slice(0, 4)
-    .map((place) => ({
-      title: place.name,
-      subtitle: t("search.savedHouse"),
-      name: place.name,
-      lat: place.lat,
-      lng: place.lng,
-      source: "saved",
-    }));
+    .map(savedPlaceResult);
+}
+
+function savedPlaceResult(place) {
+  return {
+    title: place.name,
+    subtitle: place.address && place.address !== place.name ? `${t("search.savedHouse")} · ${place.address}` : t("search.savedHouse"),
+    name: place.name,
+    address: place.address || "",
+    placeId: place.id,
+    lat: place.lat,
+    lng: place.lng,
+    source: "saved",
+  };
 }
 
 const geocodeCache = new Map();
@@ -2129,7 +2377,8 @@ function clearRouteLine({ keepControls = false } = {}) {
   }
   clearRouteControls();
   hideTurnSign();
-  if (cityControls && !keepControls) renderPittsburghCityControls();
+  clearSpeedLimit();
+  if (!keepControls) scheduleStreetSpeeds();
 }
 
 function hideTurnSign() {
@@ -2182,12 +2431,12 @@ function turnArrowSvg(turn) {
 function turnSignHtml(step, meters) {
   const turn = step.turn || turnFromText(step.instructionEn || step.instruction);
   const street = maneuverStreet(step);
-  const distance = Math.max(0, Math.round(meters));
+  const distance = milesValue(meters);
   const direction = turnDirectionLabel(turn);
   const label = street
-    ? t("nav.turnSign", { direction, street, meters: distance })
-    : `${direction} · ${distance} ${t("unit.m")}`;
-  return `<div class="turn-sign" data-turn="${escapeHtml(turn)}" role="img" aria-label="${escapeHtml(label)}"><span class="turn-sign-arrow" aria-hidden="true">${turnArrowSvg(turn)}</span><span class="turn-sign-copy"><span class="turn-sign-dir">${escapeHtml(direction)}</span>${street ? `<span class="turn-sign-street">${escapeHtml(street)}</span>` : ""}<span class="turn-sign-meters"><strong>${distance}</strong><span>${escapeHtml(t("unit.m"))}</span></span></span></div>`;
+    ? t("nav.turnSign", { direction, street, distance: spokenDistance(meters) })
+    : `${direction} · ${formatDistance(meters)}`;
+  return `<div class="turn-sign" data-turn="${escapeHtml(turn)}" role="img" aria-label="${escapeHtml(label)}"><span class="turn-sign-arrow" aria-hidden="true">${turnArrowSvg(turn)}</span><span class="turn-sign-copy"><span class="turn-sign-dir">${escapeHtml(direction)}</span>${street ? `<span class="turn-sign-street">${escapeHtml(street)}</span>` : ""}<span class="turn-sign-meters"><strong>${distance}</strong><span>${escapeHtml(t("unit.mi"))}</span></span></span></div>`;
 }
 
 function showTurnSign(step, meters) {
@@ -2245,6 +2494,7 @@ function showDestinationMarker() {
 }
 
 function renderDestinationCard() {
+  renderAddressPin();
   if (!state.destination) {
     els.destinationCard.hidden = true;
     return;
@@ -2263,15 +2513,22 @@ function renderDestinationCard() {
   }
   els.startNav.textContent = state.nav.active ? t("nav.navigating") : t("nav.start");
   els.startNav.disabled = state.nav.active;
+  renderRouteSpeedList();
 }
 
 function selectDestination(dest, { start = false } = {}) {
+  const typed = dest.typed || (dest === state.destination || dest.source === "gps" || dest.source === "saved" ? "" : currentAddressText());
   state.destination = {
     name: dest.name || dest.title,
+    address: dest.address || destinationAddress(dest),
+    typed: /^\s*\d/.test(cleanAddressQuery(typed)) ? typed : "",
+    placeId: dest.placeId || "",
     lat: dest.lat,
     lng: dest.lng,
     source: dest.source || "search",
   };
+  addrPin.editingId = null;
+  setAddrPinStatus("");
   state.nav.route = null;
   state.nav.arrived = false;
   clearRouteLine();
@@ -2286,7 +2543,6 @@ function selectDestination(dest, { start = false } = {}) {
     fillGpsAddress("start");
   }
   els.addressSearch.value = state.destination.name;
-  if (els.newAddress) els.newAddress.value = "";
   clearTimeout(searchTimer);
   if (searchAbort) searchAbort.abort();
   if (document.body.classList.contains("panel-expanded")) setPanelExpanded(false);
@@ -2313,7 +2569,8 @@ function clearDestination() {
     startMarker.remove();
     startMarker = null;
   }
-  if (els.newAddress) els.newAddress.value = "";
+  addrPin.dismissed = els.addressSearch.value.trim();
+  setAddrPinStatus("");
   renderDestinationCard();
   setSearchStatus(t("search.hint"));
 }
@@ -2483,7 +2740,9 @@ async function fetchValhallaPlan(origin, destination, costing, excludePolygons) 
   });
   const data = await response.json();
   if (!data.trip?.legs?.[0]?.shape) throw new Error(data.error || "no route");
-  return buildRoute(data.trip);
+  const route = buildRoute(data.trip);
+  route.shape = data.trip.legs[0].shape;
+  return route;
 }
 
 async function fetchOsrmPlan(origin, destination, costing) {
@@ -2706,11 +2965,11 @@ function drawRoute(route) {
     }
   }
   showRouteControls(route);
-  if (cityControls) renderPittsburghCityControls();
+  loadRouteSpeeds(route);
+  scheduleStreetSpeeds();
 }
 
 function clearRouteControls() {
-  routeControlRequest += 1;
   for (const marker of routeControlMarkers) marker.remove();
   routeControlMarkers = [];
 }
@@ -2735,15 +2994,13 @@ function routeControlIcon(kind) {
 
 function downsampleRoutePoints(route) {
   const total = route.cum[route.cum.length - 1] || 0;
-  const spacing = Math.max(22, total / 160);
-  const points = [];
-  let last = -Infinity;
-  for (let i = 0; i < route.coords.length; i += 1) {
-    if (i === 0 || i === route.coords.length - 1 || route.cum[i] - last >= spacing) {
-      points.push(route.coords[i]);
-      last = route.cum[i];
-    }
+  const spacing = Math.max(15, total / 600);
+  const points = [route.coords[0]];
+  for (let along = spacing; along < total; along += spacing) {
+    const point = pointAlongRoute(route, along);
+    points.push([point.lat, point.lng]);
   }
+  points.push(route.coords[route.coords.length - 1]);
   return { points, spacing };
 }
 
@@ -2771,57 +3028,78 @@ function routeControlBounds(route) {
   };
 }
 
-function addRouteControl(controls, kind, lat, lng, route, maxDistance) {
-  if (!Number.isFinite(lat) || !Number.isFinite(lng)) return;
-  const proj = nearestOnRoute(lat, lng, route.coords, route.cum);
-  if (proj.distance > maxDistance) return;
-  if (controls.some((item) => item.kind === kind && distanceMeters(item.lat, item.lng, lat, lng) < 12)) return;
-  controls.push({ kind, lat, lng, along: proj.along });
+function routeGrid(route) {
+  if (route.grid) return route.grid;
+  const cell = 0.001;
+  const grid = new Map();
+  for (let i = 0; i < route.coords.length - 1; i += 1) {
+    const [lat, lng] = route.coords[i];
+    const next = route.coords[i + 1];
+    const steps = Math.max(1, Math.ceil(Math.max(Math.abs(next[0] - lat), Math.abs(next[1] - lng)) / (cell / 2)));
+    for (let s = 0; s <= steps; s += 1) {
+      const x = Math.floor((lat + ((next[0] - lat) * s) / steps) / cell);
+      const y = Math.floor((lng + ((next[1] - lng) * s) / steps) / cell);
+      for (let dx = -1; dx <= 1; dx += 1) {
+        for (let dy = -1; dy <= 1; dy += 1) {
+          const key = `${x + dx}:${y + dy}`;
+          const span = grid.get(key);
+          if (span) span[1] = route.cum[i + 1];
+          else grid.set(key, [route.cum[i], route.cum[i + 1]]);
+        }
+      }
+    }
+  }
+  route.grid = grid;
+  return grid;
+}
+
+function locateControl(route, kind, lat, lng, extra = {}) {
+  if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
+  const span = routeGrid(route).get(`${Math.floor(lat / 0.001)}:${Math.floor(lng / 0.001)}`);
+  if (!span) return null;
+  const proj = nearestOnRoute(lat, lng, route.coords, route.cum, span[0], span[1]);
+  if (proj.distance > 20) return null;
+  return { kind, lat, lng, along: proj.along, offset: proj.distance, ...extra };
 }
 
 async function fetchPittsburghRouteControls(route) {
-  if (!routeTouchesPittsburgh(route)) return [];
   const box = routeControlBounds(route);
-  if (box.north - box.south > 0.45 || box.east - box.west > 0.55) return [];
   const params = new URLSearchParams({
     south: String(box.south),
     west: String(box.west),
     north: String(box.north),
     east: String(box.east),
   });
-  const response = await fetch(`/api/pittsburgh-controls?${params}`);
-  if (!response.ok) throw new Error("pittsburgh controls failed");
-  const data = await response.json();
+  const data = await fetchJsonWithTimeout(`/api/pittsburgh-controls?${params}`, { timeout: 15000 });
   const controls = [];
-  for (const point of data.signals || []) addRouteControl(controls, "signal", point.lat, point.lng, route, 32);
-  for (const point of data.stops || []) addRouteControl(controls, "stop", point.lat, point.lng, route, 34);
+  for (const [kind, list] of [["signal", data.signals], ["stop", data.stops]]) {
+    for (const point of list || []) {
+      const item = locateControl(route, kind, point.lat, point.lng);
+      if (item) controls.push(item);
+    }
+  }
   return controls;
 }
 
 async function fetchOsmRouteControls(route) {
-  const sampled = downsampleRoutePoints(route);
-  const points = sampled.points;
+  const { points, spacing } = downsampleRoutePoints(route);
   if (points.length < 2) return [];
-  const radius = Math.ceil(sampled.spacing / 2 + 18);
-  const line = points.map(([lat, lng]) => `${lat},${lng}`).join(",");
-  const query = `[out:json][timeout:25];
+  const radius = Math.ceil(Math.min(60, spacing / 2 + 12));
+  const line = points.map(([lat, lng]) => `${lat.toFixed(5)},${lng.toFixed(5)}`).join(",");
+  const query = `[out:json][timeout:20];
 (
   node(around:${radius},${line})[highway=traffic_signals];
   node(around:${radius},${line})[highway=stop];
-  node(around:${radius},${line})[traffic_sign~"(^|;)stop($|;)",i];
 );
 out body;`;
-  const endpoints = [
-    "https://overpass-api.de/api/interpreter",
-    "https://overpass.kumi.systems/api/interpreter",
-  ];
   let data = null;
-  for (const endpoint of endpoints) {
+  for (const endpoint of ["https://overpass-api.de/api/interpreter", "https://maps.mail.ru/osm/tools/overpass/api/interpreter"]) {
     try {
       const response = await fetch(endpoint, {
         method: "POST",
         headers: { "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8" },
         body: `data=${encodeURIComponent(query)}`,
+        signal: AbortSignal.timeout ? AbortSignal.timeout(20000) : undefined,
       });
       if (!response.ok) throw new Error("route controls failed");
       data = await response.json();
@@ -2830,44 +3108,142 @@ out body;`;
       data = null;
     }
   }
-  if (!data?.elements) return [];
   const controls = [];
-  for (const node of data.elements) {
-    const stopTag = String(node.tags?.traffic_sign || "");
-    const kind = node.tags?.highway === "stop" || /(^|;)stop($|;)/i.test(stopTag)
-      ? "stop"
-      : node.tags?.highway === "traffic_signals" ? "signal" : "";
+  for (const node of data?.elements || []) {
+    const tags = node.tags || {};
+    const kind = tags.highway === "stop" ? "stop" : tags.highway === "traffic_signals" ? "signal" : "";
     if (!kind) continue;
-    addRouteControl(controls, kind, node.lat, node.lon, route, kind === "stop" ? 34 : 30);
+    const direction = tags.direction || tags["traffic_signals:direction"] || "";
+    const item = locateControl(route, kind, node.lat, node.lon, {
+      osm: true,
+      directional: tags.stop !== "all" && /^(forward|backward)$/.test(direction),
+    });
+    if (item) controls.push(item);
   }
   return controls;
 }
 
-async function fetchRouteControls(route) {
-  const controls = [];
-  if (routeTouchesPittsburgh(route)) {
-    try {
-      controls.push(...await fetchPittsburghRouteControls(route));
-    } catch {
-      // Keep OpenStreetMap results if the city inventory is unavailable.
+const ROAD_RANK = { motorway: 0, trunk: 1, primary: 2, secondary: 3, tertiary: 4, unclassified: 5, residential: 6, service_other: 7 };
+
+function routeJunctions(edges) {
+  const junctions = [];
+  for (let i = 0; i < edges.length - 1; i += 1) {
+    const edge = edges[i];
+    if (!edge.crossing.length) continue;
+    junctions.push({
+      along: edge.to,
+      rank: ROAD_RANK[edge.roadClass] ?? 5,
+      crossRank: Math.min(...edge.crossing.map((cls) => ROAD_RANK[cls] ?? 7)),
+      impact: edge.impact,
+      use: edge.use,
+      grade: edge.grade,
+    });
+  }
+  return junctions;
+}
+
+function nearestJunction(junctions, along, reach) {
+  let best = null;
+  for (const junction of junctions) {
+    const gap = Math.abs(junction.along - along);
+    if (gap <= reach && (!best || gap < Math.abs(best.along - along))) best = junction;
+  }
+  return best;
+}
+
+function junctionAhead(junctions, along, reach) {
+  return junctions.find((junction) => junction.along >= along - 1 && junction.along - along <= reach) || null;
+}
+
+function junctionBehind(junctions, along, reach) {
+  for (let i = junctions.length - 1; i >= 0; i -= 1) {
+    const gap = along - junctions[i].along;
+    if (gap > 1 && gap <= reach) return junctions[i];
+  }
+  return null;
+}
+
+// Returns the position along the route where this control applies to the driver, or null.
+function controlPosition(route, item, edges, junctions) {
+  const total = route.cum[route.cum.length - 1] || 0;
+  const { along, offset } = item;
+  if (along < 3 || along > total - 3) return null;
+  if (!edges) {
+    if (item.kind === "signal") return offset <= (state.settings.mode === "foot" ? 18 : 12) ? along : null;
+    return offset <= 2 ? along : null;
+  }
+  const edge = edges.find((entry) => along <= entry.to) || edges[edges.length - 1];
+  if (edge.roadClass === "motorway") return null;
+
+  if (item.kind === "signal") {
+    if (offset > 14) return null;
+    const junction = nearestJunction(junctions, along, 30);
+    if (edge.grade || edge.use === "ramp") return junction && offset <= 6 && Math.abs(junction.along - along) <= 12 ? junction.along : null;
+    if (junction) return Math.abs(junction.along - along) <= 12 ? junction.along : along;
+    return offset <= 4 && !item.osm ? along : null;
+  }
+
+  if (edge.grade || edge.use === "turn_channel") return null;
+  const onCenter = offset <= 2.5;
+  const ahead = junctionAhead(junctions, along, 30);
+  const behind = junctionBehind(junctions, along, 30);
+  if (onCenter) {
+    const at = nearestJunction(junctions, along, 3);
+    if (at) return at.rank >= 4 || at.impact >= 3 ? at.along : null;
+    if (!ahead) return null;
+    if (behind && along - behind.along < ahead.along - along) return null;
+    return along;
+  }
+  if (offset > 12) return null;
+  const junction = nearestJunction(junctions, along, 22);
+  if (!junction) return null;
+  const yields = junction.crossRank < junction.rank || (junction.rank >= 5 && junction.crossRank <= junction.rank) || junction.impact >= 3;
+  if (!yields || (junction.rank <= 2 && junction.crossRank >= junction.rank)) return null;
+  const lead = junction.along - along;
+  if (lead < -6) return null;
+  if (lead > 4) {
+    const point = pointAlongRoute(route, along);
+    const side = (bearingDegrees(point.lat, point.lng, item.lat, item.lng) - point.heading + 360) % 360;
+    if (side > 180) return null;
+  }
+  return junction.along;
+}
+
+function selectRouteControls(route, candidates, edges) {
+  const junctions = edges ? routeJunctions(edges) : [];
+  const signals = [];
+  const stops = [];
+  if (edges) {
+    for (let i = 0; i < edges.length; i += 1) {
+      const edge = edges[i];
+      if (edge.nodeSignal && i < edges.length - 1) signals.push({ kind: "signal", along: edge.to, rank: 0 });
+      else if (edge.edgeSignal) signals.push({ kind: "signal", along: Math.max(edge.from, edge.to - 8), rank: 0 });
+    }
+  } else {
+    for (const step of route.steps || []) {
+      if (step.trafficSignal) signals.push({ kind: "signal", along: step.along || 0, rank: 0 });
     }
   }
-  try {
-    const osm = await fetchOsmRouteControls(route);
-    for (const item of osm) addRouteControl(controls, item.kind, item.lat, item.lng, route, item.kind === "stop" ? 34 : 30);
-  } catch {
-    // City data can still stand on its own inside Pittsburgh.
+  const traced = signals.slice();
+  for (const item of candidates) {
+    if (item.kind === "signal" && traced.some((signal) => Math.abs(signal.along - item.along) < 50)) continue;
+    const along = controlPosition(route, item, edges, junctions);
+    if (along == null) continue;
+    (item.kind === "signal" ? signals : stops).push({ kind: item.kind, along, rank: 1 + item.offset });
   }
-  return controls;
-}
-
-function mergeProviderSignals(route, controls) {
-  for (const step of route.steps || []) {
-    if (!step.trafficSignal) continue;
-    if (controls.some((item) => item.kind === "signal" && distanceMeters(item.lat, item.lng, step.lat, step.lng) < 22)) continue;
-    controls.push({ kind: "signal", lat: step.lat, lng: step.lng, along: step.along || 0 });
-  }
-  return controls;
+  const dedupe = (list, gap) => {
+    const kept = [];
+    for (const item of list.sort((a, b) => a.rank - b.rank || a.along - b.along)) {
+      if (!kept.some((other) => Math.abs(other.along - item.along) < gap)) kept.push(item);
+    }
+    return kept;
+  };
+  const lights = dedupe(signals, 50);
+  const signs = dedupe(stops, 35).filter((stop) => !lights.some((light) => Math.abs(light.along - stop.along) < 35));
+  return [...lights, ...signs].sort((a, b) => a.along - b.along).map(({ kind, along }) => {
+    const point = pointAlongRoute(route, along);
+    return { kind, along, lat: point.lat, lng: point.lng };
+  });
 }
 
 function mapTouchesPittsburgh() {
@@ -2875,109 +3251,77 @@ function mapTouchesPittsburgh() {
   return bounds.getNorth() >= 39.72 && bounds.getSouth() <= 41.18 && bounds.getEast() >= -80.55 && bounds.getWest() <= -79.08;
 }
 
-function clearCityControlMarkers() {
-  for (const marker of cityControlMarkers) marker.remove();
-  cityControlMarkers = [];
-}
-
-function controlsOnRoute(route) {
-  if (route.cityControls) return route.cityControls;
-  const cell = 0.001;
-  const grid = new Set();
-  const key = (x, y) => `${x}:${y}`;
-  for (let i = 0; i < route.coords.length; i += 1) {
-    const [lat, lng] = route.coords[i];
-    const next = route.coords[i + 1] || route.coords[i];
-    const steps = Math.max(1, Math.ceil(Math.max(Math.abs(next[0] - lat), Math.abs(next[1] - lng)) / (cell / 2)));
-    for (let s = 0; s <= steps; s += 1) {
-      const x = Math.floor((lat + ((next[0] - lat) * s) / steps) / cell);
-      const y = Math.floor((lng + ((next[1] - lng) * s) / steps) / cell);
-      for (let dx = -1; dx <= 1; dx += 1) {
-        for (let dy = -1; dy <= 1; dy += 1) grid.add(key(x + dx, y + dy));
-      }
-    }
-  }
-  const onRoute = new Set();
-  for (const control of cityControls) {
-    if (!grid.has(key(Math.floor(control.lat / cell), Math.floor(control.lng / cell)))) continue;
-    const limit = control.kind === "stop" ? 34 : 32;
-    if (nearestOnRoute(control.lat, control.lng, route.coords, route.cum).distance <= limit) onRoute.add(control);
-  }
-  route.cityControls = onRoute;
-  return onRoute;
-}
-
-function renderPittsburghCityControls() {
-  clearCityControlMarkers();
-  if (!cityControls || !mapTouchesPittsburgh() || map.getZoom() < 14) return;
-  const bounds = map.getBounds().pad(0.12);
+function drawRouteControls(route) {
+  clearRouteControls();
+  if (!routeLine || !route?.controls) return;
   const zoom = map.getZoom();
-  const route = routeLine && state.nav.route ? state.nav.route : null;
-  const onRoute = route ? controlsOnRoute(route) : null;
-  const occupied = new Set();
+  const bounds = map.getBounds().pad(0.5);
   const spacing = zoom < 16 ? 34 : 0;
-  const ordered = onRoute && zoom < 17 ? onRoute : cityControls;
-  for (const control of ordered) {
-    if (!bounds.contains([control.lat, control.lng])) continue;
-    const nearby = onRoute ? onRoute.has(control) : true;
-    if (onRoute && !nearby && zoom < 17) continue;
-    if (onRoute && spacing) {
+  const occupied = new Set();
+  for (const control of route.controls) {
+    if (spacing) {
       const point = map.project([control.lat, control.lng], zoom);
       const slot = `${Math.floor(point.x / spacing)}:${Math.floor(point.y / spacing)}`;
       if (occupied.has(slot)) continue;
       occupied.add(slot);
     }
+    if (!bounds.contains([control.lat, control.lng])) continue;
     const marker = L.marker([control.lat, control.lng], {
       icon: routeControlIcon(control.kind),
       interactive: false,
       keyboard: false,
-      zIndexOffset: nearby ? 640 : 300,
-      opacity: nearby ? 1 : 0.45,
+      zIndexOffset: 650,
     }).addTo(map);
-    if (onRoute) marker.getElement()?.classList.add(!nearby ? "route-muted-control" : zoom < 16 ? "route-overview-control" : "route-focus-control");
+    marker.getElement()?.classList.add(zoom < 16 ? "route-overview-control" : "route-focus-control");
+    marker.controlAlong = control.along;
     marker.controlKind = control.kind;
-    marker.cityControl = true;
-    cityControlMarkers.push(marker);
+    routeControlMarkers.push(marker);
+  }
+  syncRouteControlVisibility();
+}
+
+function syncRouteControlVisibility() {
+  const route = state.nav.route;
+  if (!routeControlMarkers.length) return;
+  let along = -Infinity;
+  if (state.nav.active && route) {
+    const guide = state.gps || state.routeStart;
+    if (guide) along = navProjection(guide.lat, guide.lng, route).along;
+  }
+  for (const marker of routeControlMarkers) {
+    const passed = state.nav.active && marker.controlAlong < along - 8;
+    marker.setOpacity(passed ? 0 : 1);
   }
 }
 
-async function ensurePittsburghCityControls() {
-  if (!mapTouchesPittsburgh()) {
-    clearCityControlMarkers();
-    return;
-  }
-  if (!cityControls) {
-    if (!cityControlsPromise) {
-      cityControlsPromise = fetch("/api/pittsburgh-controls?all=1")
-        .then((response) => {
-          if (!response.ok) throw new Error("pittsburgh city controls failed");
-          return response.json();
-        })
-        .then((data) => {
-          const controls = [];
-          for (const point of data.signals || []) {
-            if (Number.isFinite(point.lat) && Number.isFinite(point.lng)) controls.push({ kind: "signal", lat: point.lat, lng: point.lng });
-          }
-          for (const point of data.stops || []) {
-            if (Number.isFinite(point.lat) && Number.isFinite(point.lng)) controls.push({ kind: "stop", lat: point.lat, lng: point.lng });
-          }
-          cityControls = controls;
-          window.pittsburghControlCounts = {
-            signals: (data.signals || []).length,
-            stops: (data.stops || []).length,
-            total: controls.length,
-          };
-          return controls;
-        })
-        .catch(() => {
-          cityControlsPromise = null;
-          return null;
-        });
+function showRouteControls(route) {
+  if (!route) return;
+  if (route.controls) drawRouteControls(route);
+  if (route.controlsLoading) return;
+  route.controlsLoading = true;
+  const driving = state.settings.mode !== "foot" && state.settings.provider !== "mock";
+  const edgesReady = driving ? loadRouteEdges(route).catch(() => null) : Promise.resolve(null);
+  const publish = (candidates, edges) => {
+    route.controls = selectRouteControls(route, candidates, edges);
+    if (routeLine && state.nav.route === route) drawRouteControls(route);
+  };
+  (async () => {
+    let local = null;
+    if (routeTouchesPittsburgh(route)) {
+      const [edges, found] = await Promise.all([edgesReady, fetchPittsburghRouteControls(route).catch(() => null)]);
+      local = found;
+      publish(local || [], edges);
+      const inside = route.coords.every(([lat, lng]) => lat >= 39.72 && lat <= 41.18 && lng >= -80.55 && lng <= -79.08);
+      if (local && inside) return;
+    } else {
+      const edges = await edgesReady;
+      if (edges) publish([], edges);
     }
-    await cityControlsPromise;
-  }
-  if (cityControls && mapTouchesPittsburgh()) clearRouteControls();
-  renderPittsburghCityControls();
+    const [edges, osm] = await Promise.all([edgesReady, fetchOsmRouteControls(route).catch(() => [])]);
+    publish([...(local || []), ...osm], edges);
+  })().catch(() => {
+    if (!route.controls) publish([], null);
+  });
 }
 
 function clearVisibleAddresses() {
@@ -3027,56 +3371,6 @@ async function refreshVisibleAddresses() {
   }
 }
 
-function drawRouteControls(route) {
-  clearRouteControls();
-  if (cityControls && mapTouchesPittsburgh()) return;
-  const controls = route.controls || [];
-  for (const control of controls) {
-    const marker = L.marker([control.lat, control.lng], {
-      icon: routeControlIcon(control.kind),
-      interactive: false,
-      keyboard: false,
-      zIndexOffset: 650,
-    }).addTo(map);
-    marker.controlAlong = control.along;
-    marker.controlKind = control.kind;
-    routeControlMarkers.push(marker);
-  }
-  syncRouteControlVisibility();
-}
-
-function syncRouteControlVisibility() {
-  const route = state.nav.route;
-  let along = -Infinity;
-  if (state.nav.active && route) {
-    const guide = state.gps || state.routeStart;
-    if (guide) along = nearestOnRoute(guide.lat, guide.lng, route.coords, route.cum).along;
-  }
-  for (const marker of routeControlMarkers) {
-    const passed = state.nav.active && marker.controlAlong < along - 8;
-    marker.setOpacity(passed ? 0 : 1);
-  }
-}
-
-async function showRouteControls(route) {
-  if (!route) return;
-  if (route.controls) {
-    drawRouteControls(route);
-    return;
-  }
-  const requestId = routeControlRequest + 1;
-  routeControlRequest = requestId;
-  let controls = [];
-  try {
-    controls = await fetchRouteControls(route);
-  } catch {
-    controls = [];
-  }
-  if (requestId !== routeControlRequest) return;
-  route.controls = mergeProviderSignals(route, controls);
-  if (routeLine) drawRouteControls(route);
-}
-
 function avoidStreetKey(name) {
   return streetKey(name);
 }
@@ -3096,7 +3390,32 @@ function normalizeClosure(raw) {
     name: String(raw.name || "").trim() || t("avoid.segment"),
     points,
     polygon,
+    street: Boolean(raw.street),
   };
+}
+
+function closureLine(points) {
+  const coords = points.map((point) => [point.lat, point.lng]);
+  return { coords, cum: cumulativeDistances(coords) };
+}
+
+function sliceLine(line, from, to) {
+  const a = pointAlongRoute(line, from);
+  const b = pointAlongRoute(line, to);
+  const points = [{ lat: a.lat, lng: a.lng }];
+  for (let i = 0; i < line.coords.length; i += 1) {
+    if (line.cum[i] > from + 1 && line.cum[i] < to - 1) points.push({ lat: line.coords[i][0], lng: line.coords[i][1] });
+  }
+  points.push({ lat: b.lat, lng: b.lng });
+  return points;
+}
+
+// The inner part of a closure, so cross streets at either end stay open.
+function closureCore(points) {
+  const line = closureLine(points);
+  const total = line.cum[line.cum.length - 1];
+  const trim = Math.min(15, total * 0.2);
+  return sliceLine(line, trim, total - trim);
 }
 
 function bufferClosure(points, width = 24) {
@@ -3139,7 +3458,11 @@ function bufferClosure(points, width = 24) {
 }
 
 function renderAvoidList() {
-  els.avoidList.replaceChildren();
+  for (const list of [els.avoidList, closureUi.list]) renderClosureItems(list);
+}
+
+function renderClosureItems(list) {
+  list.replaceChildren();
   for (const closure of state.settings.closures) {
     const item = document.createElement("li");
     item.className = "avoid-item";
@@ -3151,7 +3474,7 @@ function renderAvoidList() {
     remove.textContent = t("avoid.remove");
     remove.addEventListener("click", () => removeClosure(closure.id));
     item.append(name, remove);
-    els.avoidList.append(item);
+    list.append(item);
   }
 }
 
@@ -3173,15 +3496,31 @@ function drawClosures() {
         interactive: false,
       }).addTo(closureLayer);
     } else {
+      L.polyline(latlngs, { pane: "closurePane", color: "#ffffff", weight: 12, opacity: 0.95, interactive: false }).addTo(closureLayer);
       L.polyline(latlngs, {
-        color: "#e08b7a",
+        pane: "closurePane",
+        color: "#d32f2f",
         weight: 8,
-        opacity: 0.9,
+        opacity: 1,
+        dashArray: "10 10",
+        lineCap: "butt",
         interactive: false,
         className: "closure-line",
       }).addTo(closureLayer);
     }
   }
+}
+
+function closureDraftLine() {
+  const points = [];
+  for (const leg of closureUi.legs) points.push(...(points.length ? leg.points.slice(1) : leg.points));
+  return points;
+}
+
+function closureLength(points) {
+  if (points.length < 2) return 0;
+  const { cum } = closureLine(points);
+  return cum[cum.length - 1];
 }
 
 function drawClosureDraft() {
@@ -3190,19 +3529,52 @@ function drawClosureDraft() {
     closureDraftLayer = null;
   }
   if (!closureDraft.length) return;
-  closureDraftLayer = L.polyline(closureDraft.map((point) => [point.lat, point.lng]), {
-    color: "#e4c56a",
-    weight: 6,
-    dashArray: "6 8",
-    interactive: false,
-  }).addTo(map);
+  closureDraftLayer = L.layerGroup().addTo(map);
+  const line = closureDraftLine().map((point) => [point.lat, point.lng]);
+  if (line.length > 1) {
+    L.polyline(line, { pane: "closurePane", color: "#ffffff", weight: 13, opacity: 0.95, interactive: false }).addTo(closureDraftLayer);
+    L.polyline(line, { pane: "closurePane", color: "#e53935", weight: 9, opacity: 1, interactive: false }).addTo(closureDraftLayer);
+  }
+  closureDraft.forEach((point, index) => {
+    L.marker([point.lat, point.lng], {
+      icon: L.divIcon({ className: "closure-point-icon", html: `<span class="closure-point">${index + 1}</span>`, iconSize: [26, 26], iconAnchor: [13, 13] }),
+      interactive: false,
+      keyboard: false,
+      zIndexOffset: 1200,
+    }).addTo(closureDraftLayer);
+  });
+}
+
+function showClosureToast(text) {
+  clearTimeout(closureUi.toastTimer);
+  closureUi.toast.textContent = text;
+  closureUi.toast.hidden = false;
+  closureUi.toastTimer = setTimeout(() => { closureUi.toast.hidden = true; }, 5000);
 }
 
 function syncClosureUi() {
-  els.avoidCurrent.setAttribute("aria-pressed", state.closing ? "true" : "false");
-  els.avoidDrawActions.hidden = !state.closing;
-  document.getElementById("map").classList.toggle("map-crosshair", state.closing || state.armed);
-  if (els.avoidHint) els.avoidHint.textContent = state.closing ? t("avoid.tap") : t("avoid.hint");
+  const on = Boolean(state.closing);
+  els.avoidCurrent.setAttribute("aria-pressed", on ? "true" : "false");
+  els.avoidDrawActions.hidden = !on;
+  closureUi.open.hidden = on;
+  document.getElementById("map").classList.toggle("map-crosshair", on || Boolean(state.armed));
+  if (els.avoidHint) els.avoidHint.textContent = t("avoid.hint");
+  if (document.body.classList.contains("closing-street") !== on) {
+    document.body.classList.toggle("closing-street", on);
+    if (on) map.doubleClickZoom.disable();
+    else map.doubleClickZoom.enable();
+    map.invalidateSize({ animate: false });
+  }
+  if (!on) return;
+  const tracing = closureUi.legs.some((leg) => leg.pending);
+  const count = closureDraft.length;
+  closureUi.status.textContent = tracing ? t("avoid.tracing")
+    : count === 0 ? t("avoid.tap")
+    : count === 1 ? t("avoid.tapEnd")
+    : t("avoid.tapMore", { distance: formatDistance(closureLength(closureDraftLine())) });
+  els.avoidFinish.disabled = count < 2 || closureUi.busy;
+  closureUi.undo.disabled = count === 0 || closureUi.busy;
+  closureUi.ahead.hidden = !state.nav.active || count > 0 || !state.nav.route;
 }
 
 function startClosureMark(label = "") {
@@ -3210,77 +3582,174 @@ function startClosureMark(label = "") {
   state.armed = false;
   syncArmUi();
   closureDraft = [];
+  closureUi.legs = [];
+  closureUi.busy = false;
+  closureUi.toast.hidden = true;
   closureLabel = String(label || els.avoidSearch.value || "").trim();
+  map.closePopup();
+  document.activeElement?.blur?.();
+  if (state.nav.active) {
+    setFollow(false);
+    resetMapHeading();
+  }
   drawClosureDraft();
   syncClosureUi();
-  setSearchStatus(t("avoid.tap"));
+  if (state.nav.active) frameClosureAhead();
+}
+
+function frameClosureAhead() {
+  const route = state.nav.route;
+  if (!route?.coords?.length) return;
+  const guide = state.gps || routeOrigin();
+  const total = route.cum[route.cum.length - 1];
+  const from = guide ? nearestOnRoute(guide.lat, guide.lng, route.coords, route.cum).along : 0;
+  const reach = state.settings.mode === "foot" ? 250 : 600;
+  const points = sliceLine(route, from, Math.min(total, from + reach)).map((point) => [point.lat, point.lng]);
+  const bar = els.avoidDrawActions.offsetHeight + 60;
+  map.fitBounds(L.latLngBounds(points), {
+    paddingTopLeft: [50, 60],
+    paddingBottomRight: [50, bar],
+    maxZoom: 17,
+    animate: false,
+  });
 }
 
 function cancelClosureMark() {
+  const was = state.closing;
   state.closing = false;
   closureDraft = [];
+  closureUi.legs = [];
+  closureUi.busy = false;
   closureLabel = "";
+  drawClosureDraft();
+  syncClosureUi();
+  if (was && state.nav.active) resumeFollow();
+}
+
+function closureReach() {
+  const lat = map.getCenter().lat;
+  const metersPerPixel = (40075016 * Math.cos((lat * Math.PI) / 180)) / 2 ** (map.getZoom() + 8);
+  return clamp(metersPerPixel * 22, 12, 60);
+}
+
+function snapClosurePoint(lat, lng) {
+  const route = state.nav.route;
+  if (!route?.coords?.length) return { lat, lng };
+  const hit = nearestOnRoute(lat, lng, route.coords, route.cum);
+  if (hit.distance > closureReach()) return { lat, lng };
+  const point = pointAlongRoute(route, hit.along);
+  return { lat: point.lat, lng: point.lng, route, along: hit.along };
+}
+
+async function streetBetween(a, b, costing) {
+  const response = await fetch("https://valhalla1.openstreetmap.de/route", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      locations: [{ lat: a.lat, lon: a.lng }, { lat: b.lat, lon: b.lng }],
+      costing,
+      directions_options: { units: "kilometers" },
+    }),
+    signal: AbortSignal.timeout ? AbortSignal.timeout(6000) : undefined,
+  });
+  const data = await response.json();
+  const leg = data.trip?.legs?.[0];
+  if (!leg?.shape) return null;
+  const points = decodePolyline(leg.shape, 6).map(([lat, lng]) => ({ lat, lng }));
+  if (points.length < 2) return null;
+  const named = (leg.maneuvers || []).filter((m) => m.street_names?.length).sort((x, y) => y.length - x.length)[0];
+  return { points, length: closureLength(points), name: named?.street_names[0] || "" };
+}
+
+async function traceClosureLeg(a, b) {
+  const straight = distanceMeters(a.lat, a.lng, b.lat, b.lng);
+  const limit = straight * 1.8 + 40;
+  const costing = state.settings.mode === "foot" ? "pedestrian" : "auto";
+  let best = await streetBetween(a, b, costing).catch(() => null);
+  if ((!best || best.length > straight * 1.3 + 20) && costing === "auto") {
+    const back = await streetBetween(b, a, costing).catch(() => null);
+    if (back && (!best || back.length < best.length)) best = { ...back, points: back.points.reverse() };
+  }
+  if (!best || best.length > limit) return null;
+  const first = best.points[0];
+  const last = best.points[best.points.length - 1];
+  if (distanceMeters(a.lat, a.lng, first.lat, first.lng) > 80 || distanceMeters(b.lat, b.lng, last.lat, last.lng) > 80) return null;
+  return best;
+}
+
+function addClosureLeg(a, b) {
+  const leg = { points: [{ lat: a.lat, lng: a.lng }, { lat: b.lat, lng: b.lng }], name: "", pending: null };
+  closureUi.legs.push(leg);
+  const straight = distanceMeters(a.lat, a.lng, b.lat, b.lng);
+  if (a.route && a.route === b.route && Math.abs(b.along - a.along) < straight * 2.5 + 60) {
+    leg.points = sliceLine(a.route, Math.min(a.along, b.along), Math.max(a.along, b.along));
+    if (b.along < a.along) leg.points.reverse();
+    const mid = (a.along + b.along) / 2;
+    const step = [...a.route.steps].reverse().find((item) => item.along <= mid);
+    leg.name = step?.streetNames?.[0] || "";
+    return;
+  }
+  if (state.settings.provider === "mock") return;
+  leg.pending = traceClosureLeg(a, b).then((found) => {
+    leg.pending = null;
+    if (!closureUi.legs.includes(leg)) return;
+    if (found) {
+      leg.points = found.points;
+      leg.name = found.name;
+      Object.assign(a, found.points[0]);
+      Object.assign(b, found.points[found.points.length - 1]);
+      for (const other of closureUi.legs) {
+        if (other.pending) {
+          const index = closureUi.legs.indexOf(other);
+          const [p, q] = [closureDraft[index], closureDraft[index + 1]];
+          other.points = [{ lat: p.lat, lng: p.lng }, { lat: q.lat, lng: q.lng }];
+        }
+      }
+    }
+    drawClosureDraft();
+    syncClosureUi();
+  });
+}
+
+function addClosurePoint(latlng) {
+  if (closureUi.busy) return;
+  const point = snapClosurePoint(latlng.lat, latlng.lng);
+  const prev = closureDraft[closureDraft.length - 1];
+  if (prev && distanceMeters(prev.lat, prev.lng, point.lat, point.lng) < 8) return;
+  closureDraft.push(point);
+  if (prev) addClosureLeg(prev, point);
   drawClosureDraft();
   syncClosureUi();
 }
 
-function snapClosurePoint(lat, lng) {
-  const route = state.nav.route || lastAvoidRoute;
-  if (!route?.coords?.length) return { lat, lng };
-  const hit = nearestOnRoute(lat, lng, route.coords, route.cum);
-  if (hit.distance > 35) return { lat, lng };
-  let best = route.coords[0];
-  let bestDist = Infinity;
-  for (const coord of route.coords) {
-    const dist = distanceMeters(lat, lng, coord[0], coord[1]);
-    if (dist < bestDist) {
-      best = coord;
-      bestDist = dist;
-    }
-  }
-  return { lat: best[0], lng: best[1] };
-}
-
-function routeSliceBetween(start, end) {
-  const route = state.nav.route || lastAvoidRoute;
-  if (!route?.coords?.length) return null;
-  const a = nearestOnRoute(start.lat, start.lng, route.coords, route.cum);
-  const b = nearestOnRoute(end.lat, end.lng, route.coords, route.cum);
-  if (a.distance > 40 || b.distance > 40) return null;
-  const from = Math.min(a.along, b.along);
-  const to = Math.max(a.along, b.along);
-  const points = [];
-  for (let i = 0; i < route.coords.length; i += 1) {
-    if (route.cum[i] + 1 < from || route.cum[i] - 1 > to) continue;
-    points.push({ lat: route.coords[i][0], lng: route.coords[i][1] });
-  }
-  return points.length ? points : null;
-}
-
-function addClosurePoint(latlng) {
-  closureDraft.push(snapClosurePoint(latlng.lat, latlng.lng));
+function undoClosurePoint() {
+  closureDraft.pop();
+  closureUi.legs.pop();
   drawClosureDraft();
-  setSearchStatus(t("avoid.tap"));
+  syncClosureUi();
 }
 
-function finishClosureMark() {
-  if (!closureDraft.length) {
-    setSearchStatus(t("avoid.needPoints"));
-    return;
-  }
-  let points = closureDraft.slice();
-  if (points.length >= 2) {
-    const sliced = routeSliceBetween(points[0], points[points.length - 1]);
-    if (sliced) points = sliced;
-  }
-  const name = closureLabel
-    ? t("avoid.namedSegment", { name: closureLabel })
-    : t("avoid.segment");
+async function finishClosureMark() {
+  if (closureDraft.length < 2 || closureUi.busy) return;
+  const legs = closureUi.legs;
+  closureUi.busy = true;
+  syncClosureUi();
+  await Promise.all(legs.map((leg) => leg.pending));
+  if (!state.closing || legs !== closureUi.legs) return;
+  const points = closureDraftLine();
+  const longest = [...legs].filter((leg) => leg.name).sort((x, y) => closureLength(y.points) - closureLength(x.points))[0];
+  saveClosure(points, closureLabel || longest?.name || "");
+}
+
+async function saveClosure(points, label) {
+  const length = closureLength(points);
+  const name = `${label ? t("avoid.namedSegment", { name: label }) : t("avoid.segment")} · ${formatDistance(length)}`;
   const closure = normalizeClosure({
     id: `closure-${Date.now()}`,
     name,
     points,
-    polygon: bufferClosure(points),
+    polygon: bufferClosure(closureCore(points), 8),
+    street: true,
   });
   state.settings.closures.push(closure);
   persist();
@@ -3289,8 +3758,22 @@ function finishClosureMark() {
   els.avoidResults.replaceChildren();
   renderAvoidList();
   drawClosures();
-  setSearchStatus(t("avoid.closedAdded", { name: closure.name }));
-  recalculateForAvoid();
+  const reroutes = Boolean(state.destination && routeOrigin());
+  const message = t(reroutes ? "avoid.closedAdded" : "avoid.added", { name: closure.name });
+  setSearchStatus(message);
+  showClosureToast(message);
+  const ok = await recalculateForAvoid();
+  if (reroutes && ok === false && !state.nav.rerouting) {
+    if (state.nav.active) {
+      state.settings.closures = state.settings.closures.filter((entry) => entry.id !== closure.id);
+      persist();
+      renderAvoidList();
+      drawClosures();
+      state.nav.phase = "DRIVING";
+      updateNavigation();
+    }
+    showClosureToast(t("avoid.blocked"));
+  }
 }
 
 function removeClosure(id) {
@@ -3308,6 +3791,10 @@ function closurePolygons() {
 }
 
 function pointHitsClosure(lat, lng, closure) {
+  if (closure.street) {
+    const hit = closestPointOnLine(lat, lng, closureCore(closure.points));
+    return Boolean(hit && hit.distance < 6);
+  }
   return closure.points.some((point, index) => {
     if (index === 0) return distanceMeters(lat, lng, point.lat, point.lng) < 22;
     const prev = closure.points[index - 1];
@@ -3317,7 +3804,20 @@ function pointHitsClosure(lat, lng, closure) {
 }
 
 function routeHitsClosure(route) {
-  return state.settings.closures.some((closure) => route.coords.some(([lat, lng]) => pointHitsClosure(lat, lng, closure)));
+  return state.settings.closures.some((closure) => {
+    if (!closure.street) return route.coords.some(([lat, lng]) => pointHitsClosure(lat, lng, closure));
+    const line = closureLine(closureCore(closure.points));
+    const total = line.cum[line.cum.length - 1];
+    let hits = 0;
+    for (const share of [0.25, 0.5, 0.75]) {
+      const point = pointAlongRoute(line, total * share);
+      const near = nearestOnRoute(point.lat, point.lng, route.coords, route.cum);
+      if (near.distance > 6) continue;
+      const turn = Math.abs(angleDelta(point.heading, pointAlongRoute(route, near.along).heading)) % 180;
+      if (turn < 35 || turn > 145) hits += 1;
+    }
+    return hits >= 2;
+  });
 }
 
 function routeStretchAhead(meters = 150) {
@@ -3325,13 +3825,10 @@ function routeStretchAhead(meters = 150) {
   const guide = state.gps || routeOrigin();
   if (!route?.coords?.length || !guide) return null;
   const proj = nearestOnRoute(guide.lat, guide.lng, route.coords, route.cum);
-  const end = proj.along + meters;
-  const points = [];
-  for (let i = 0; i < route.coords.length; i += 1) {
-    if (route.cum[i] + 1 < proj.along || route.cum[i] - 1 > end) continue;
-    points.push({ lat: route.coords[i][0], lng: route.coords[i][1] });
-  }
-  return points.length ? points : [{ lat: guide.lat, lng: guide.lng }];
+  const total = route.cum[route.cum.length - 1];
+  const from = Math.min(total, proj.along + 40);
+  const to = Math.min(total - 30, from + meters);
+  return to - from >= 15 ? sliceLine(route, from, to) : null;
 }
 
 function routeAnchor() {
@@ -3510,10 +4007,14 @@ async function searchAvoidStreets(query) {
 
 function recalculateForAvoid() {
   if (state.nav.route) lastAvoidRoute = state.nav.route;
-  state.nav.route = null;
-  clearRouteLine();
+  if (!state.nav.active) {
+    state.nav.route = null;
+    clearRouteLine();
+  }
   if (state.nav.active && state.gps) state.nav.rerouteFromGps = true;
-  if (state.destination && routeOrigin()) fetchRoute({ previewOnly: !state.nav.active });
+  if (state.destination && routeOrigin()) return fetchRoute({ previewOnly: !state.nav.active });
+  renderDestinationCard();
+  return null;
 }
 
 function currentRouteStreet() {
@@ -3559,20 +4060,12 @@ async function avoidThisStreet() {
     startClosureMark(els.avoidSearch.value.trim());
     return;
   }
-  setSearchStatus(t("avoid.lookingUp"));
-  try {
-    const points = routeStretchAhead(150);
-    const street = currentRouteStreet() || (await lookupCurrentStreet())?.name || "";
-    if (!points) {
-      setSearchStatus(t("avoid.noCurrent"));
-      return;
-    }
-    closureDraft = points;
-    closureLabel = street;
-    finishClosureMark();
-  } catch {
-    setSearchStatus(t("avoid.noCurrent"));
+  const points = routeStretchAhead(150);
+  if (!points) {
+    closureUi.status.textContent = t("avoid.noCurrent");
+    return;
   }
+  saveClosure(points, currentRouteStreet());
 }
 
 function addAvoidStreet(street) {
@@ -3583,10 +4076,10 @@ function addAvoidStreet(street) {
   }
   els.avoidSearch.value = name;
   els.avoidResults.replaceChildren();
+  startClosureMark(name);
   if (Number.isFinite(Number(street.lat)) && Number.isFinite(Number(street.lng))) {
     map.setView([Number(street.lat), Number(street.lng)], Math.max(map.getZoom(), 16));
   }
-  startClosureMark(name);
 }
 
 async function addAvoidStreetFromInput() {
@@ -3762,6 +4255,7 @@ function renderNavBanner({ kicker, distance, instruction, thenText, remaining, e
   els.navBanner.hidden = state.nav.bannerClosed;
   els.navReopen.hidden = !state.nav.active || !state.nav.bannerClosed;
   els.navKicker.textContent = kicker;
+  renderNavPin();
   els.navPhase.textContent = state.nav.phase && state.nav.phase !== "IDLE" ? t(`nav.phase.${state.nav.phase}`) : "";
   els.navDistance.textContent = distance;
   els.navInstruction.textContent = instruction;
@@ -3796,9 +4290,47 @@ function vehiclePosition() {
   return state.gps || state.routeStart;
 }
 
+function routeHeadingAt(route, along) {
+  const total = route.cum[route.cum.length - 1] || 0;
+  const ahead = state.settings.mode === "foot" ? 10 : 20;
+  const from = Math.max(0, Math.min(along, total - ahead));
+  const a = pointAlongRoute(route, from);
+  const b = pointAlongRoute(route, Math.min(total, from + ahead));
+  if (distanceMeters(a.lat, a.lng, b.lat, b.lng) < 2) return a.heading;
+  return bearingDegrees(a.lat, a.lng, b.lat, b.lng);
+}
+
+function alignMapWithRoute(lat, lng) {
+  const route = state.nav.route;
+  if (!state.nav.active || state.closing || !route?.coords || route.coords.length < 2) return;
+  const motion = state.settings.mode === "foot" ? walkMotion : carMotion;
+  const along = motion.route === route && motion.along != null ? motion.along : nearestOnRoute(lat, lng, route.coords, route.cum).along;
+  setMapHeading(routeHeadingAt(route, along));
+}
+
+function fitRotatedRoute(route) {
+  const first = route.coords[0];
+  const last = route.coords[route.coords.length - 1];
+  setMapHeading(bearingDegrees(first[0], first[1], last[0], last[1]), true);
+  const turned = route.coords.map((coord) => {
+    const p = map.project(coord, 0);
+    return rotatePoint(p.x, p.y, -mapTurn.heading);
+  });
+  const box = L.bounds(turned);
+  const size = box.getSize();
+  const width = Math.max(80, mapTurn.stage.clientWidth - 96);
+  const height = Math.max(80, mapTurn.stage.clientHeight - 96);
+  const scale = Math.min(width / (size.x || 1e-6), height / (size.y || 1e-6));
+  const zoom = clamp(Math.floor(Math.log2(scale)), map.getMinZoom(), 17);
+  const mid = box.getCenter();
+  map.setView(map.unproject(rotatePoint(mid.x, mid.y, mapTurn.heading), 0), zoom, { animate: false });
+}
+
 function keepRouteInView(lat, lng, animate = false) {
-  if (!state.nav.active || !state.nav.follow) return;
+  if (!state.nav.active || !state.nav.follow || mapTouch.held) return;
   if (!Number.isFinite(lat) || !Number.isFinite(lng)) return;
+  if (!state.gps && state.nav.route) return;
+  alignMapWithRoute(lat, lng);
   let center = [lat, lng];
   let zoom = Math.max(map.getZoom(), navZoom());
   const route = state.nav.route;
@@ -3809,7 +4341,8 @@ function keepRouteInView(lat, lng, animate = false) {
       const onRoute = pointAlongRoute(route, proj.along);
       const ahead = pointAlongRoute(route, proj.along + 40);
       const bounds = L.latLngBounds([[lat, lng], [onRoute.lat, onRoute.lng], [ahead.lat, ahead.lng]]);
-      const fit = map.getBoundsZoom(bounds, false, L.point(120, 120));
+      const extra = mapTurn.on ? map.getSize().x - Math.min(mapTurn.stage.clientWidth, mapTurn.stage.clientHeight) : 0;
+      const fit = map.getBoundsZoom(bounds, false, L.point(120 + extra, 120 + extra));
       if (fit < zoom) {
         zoom = Math.max(map.getMinZoom(), fit);
         center = bounds.getCenter();
@@ -3831,20 +4364,53 @@ function scheduleFollowResume() {
   followResumeTimer = setTimeout(() => {
     followResumeTimer = 0;
     if (!state.nav.active || state.nav.follow) return;
-    if (state.closing) {
+    if (mapTouch.held || state.closing) {
       scheduleFollowResume();
       return;
     }
-    state.nav.follow = true;
-    const pos = vehiclePosition();
-    if (pos) keepRouteInView(pos.lat, pos.lng, true);
-  }, 5000);
+    resumeFollow();
+  }, 800);
+}
+
+function resumeFollow() {
+  mapTouch.held = false;
+  setFollow(true);
+  if (!state.gps) {
+    if (state.nav.route) fitRotatedRoute(state.nav.route);
+    return;
+  }
+  const vehicle = vehiclePosition() || state.gps;
+  map.setView([vehicle.lat, vehicle.lng], navZoom(), { animate: false });
+  keepRouteInView(vehicle.lat, vehicle.lng, false);
+}
+
+function setFollow(on) {
+  state.nav.follow = on;
+  if (on) clearTimeout(followResumeTimer);
+  else scheduleFollowResume();
+  const free = state.nav.active && !on;
+  els.recenter.dataset.i18n = free ? "map.backToRoute" : "map.myLocation";
+  els.recenter.textContent = t(els.recenter.dataset.i18n);
+  els.recenter.classList.toggle("free-map", free);
+}
+
+function pauseFollow() {
+  if (!state.nav.active) return;
+  if (state.nav.follow) setFollow(false);
+  else scheduleFollowResume();
 }
 
 function setNavLayout(on) {
   if (document.body.classList.contains("navigating") === on) return;
   document.body.classList.toggle("navigating", on);
+  if (!on) {
+    if (state.closing) cancelClosureMark();
+    resetMapHeading();
+    setFollow(true);
+  }
   styleRouteLine();
+  clearSpeedLimit();
+  scheduleStreetSpeeds();
   if (userMarker) {
     userMarker.setRadius(on ? 11 : 8);
     userMarker.bringToFront();
@@ -3909,6 +4475,11 @@ function updateNavigation() {
   const routePoint = pointAlongRoute(route, proj.along);
   const heading = Number.isFinite(state.gps?.heading) ? state.gps.heading : routePoint.heading;
   placeVehicle(guide.lat, guide.lng, heading);
+  if (!state.gps && !state.closing && mapTurn.overview !== route) {
+    mapTurn.overview = route;
+    fitRotatedRoute(route);
+  }
+  renderSpeedPanel(route, proj);
   if (userMarker && state.gps && proj.distance <= Math.max(25, state.gps.accuracy || 0)) {
     userMarker.setLatLng([routePoint.lat, routePoint.lng]);
     accuracyCircle?.setLatLng([routePoint.lat, routePoint.lng]);
@@ -4099,8 +4670,8 @@ function animateDrivingCar(route, targetAlong, lat, lng, heading) {
     const t = Math.min(1, (now - started) / duration);
     const along = startAlong + (targetAlong - startAlong) * t;
     const point = pointAlongRoute(route, along);
-    setCarPose(point.lat, point.lng, point.heading);
     carMotion.along = along;
+    setCarPose(point.lat, point.lng, point.heading);
     trimDrivenRoute(route, along);
     if (t < 1) carMotion.frame = requestAnimationFrame(step);
     else carMotion.frame = 0;
@@ -4141,11 +4712,13 @@ function setWalkPose(lat, lng, heading) {
       }),
       zIndexOffset: 1000,
     }).addTo(map);
+    keepRouteInView(lat, lng, false);
     return;
   }
   window.walkMarker.setLatLng([lat, lng]).addTo(map);
   const el = window.walkMarker.getElement()?.querySelector(".walk-glyph");
   if (el) el.style.transform = `rotate(${heading}deg)`;
+  keepRouteInView(lat, lng, false);
 }
 
 function animateWalking(route, targetAlong, lat, lng, heading) {
@@ -4165,8 +4738,8 @@ function animateWalking(route, targetAlong, lat, lng, heading) {
     const t = Math.min(1, (now - started) / duration);
     const along = startAlong + (targetAlong - startAlong) * t;
     const point = pointAlongRoute(route, along);
-    setWalkPose(point.lat, point.lng, point.heading);
     walkMotion.along = along;
+    setWalkPose(point.lat, point.lng, point.heading);
     if (t < 1) walkMotion.frame = requestAnimationFrame(step);
     else walkMotion.frame = 0;
   };
@@ -4243,10 +4816,9 @@ async function startNavigation() {
   state.nav.arrived = false;
   state.nav.phase = "DRIVING";
   state.nav.bannerClosed = false;
-  state.nav.follow = true;
+  setFollow(true);
   state.nav.progress = null;
   state.nav.rerouteRetryAt = 0;
-  clearTimeout(followResumeTimer);
   state.nav.spokenKey = "";
   state.nav.spokenSoon = "";
   speechGuide.reset();
@@ -4276,8 +4848,8 @@ async function startNavigation() {
     const pos = vehiclePosition() || state.gps;
     map.setView([pos.lat, pos.lng], navZoom(), { animate: false });
     keepRouteInView(pos.lat, pos.lng, false);
-  } else if (routeLine) {
-    map.fitBounds(routeLine.getBounds(), { padding: [48, 48], maxZoom: 17 });
+  } else if (routeLine && state.nav.route) {
+    fitRotatedRoute(state.nav.route);
   }
   renderDestinationCard();
 }
@@ -4287,10 +4859,9 @@ function stopNavigation({ keepDestination = true } = {}) {
   state.nav.arrived = false;
   state.nav.phase = "IDLE";
   state.nav.bannerClosed = false;
-  state.nav.follow = true;
+  setFollow(true);
   state.nav.progress = null;
   state.nav.rerouteRetryAt = 0;
-  clearTimeout(followResumeTimer);
   state.nav.offRouteSince = 0;
   if (state.nav.offRouteTimer) {
     clearTimeout(state.nav.offRouteTimer);
@@ -4357,7 +4928,11 @@ function syncSimButtons() {
 }
 
 function stopSimulation({ keepFix = false } = {}) {
-  if (state.sim.active) resetGpsFilter();
+  if (state.sim.active) {
+    resetGpsFilter();
+    travelSpeed.samples = [];
+    setTravelSpeed(0);
+  }
   if (state.sim.timer) {
     clearInterval(state.sim.timer);
     state.sim.timer = 0;
@@ -4598,6 +5173,8 @@ els.useGpsActive.addEventListener("click", () => useGpsForDest());
 
 async function lookupPlace(query, { includeSaved = false } = {}) {
   const trimmed = query.trim();
+  const exact = placesForAddress(trimmed)[0];
+  if (exact) return { ...savedPlaceResult(exact), typed: trimmed };
   if (includeSaved) {
     const saved = localMatches(trimmed)[0];
     if (saved) return saved;
@@ -4648,44 +5225,10 @@ async function resolveStartInput() {
 }
 
 async function resolveDestInput() {
-  const typedNew = els.newAddress ? els.newAddress.value.trim() : "";
-  if (typedNew.length >= 3 && (!state.destination || typedNew !== state.destination.name)) {
-    const found = await lookupPlace(typedNew);
-    if (found) return found;
-  }
   const typed = els.addressSearch.value.trim();
   if (state.destination && (!typed || typed === state.destination.name)) return state.destination;
-  if (typed.length < 3) return typedNew.length >= 3 ? lookupPlace(typedNew) : null;
+  if (typed.length < 3) return null;
   return lookupPlace(typed, { includeSaved: true });
-}
-
-async function goToNewAddress() {
-  const typed = els.newAddress.value.trim();
-  if (typed.length < 3) {
-    setSearchStatus(t("newAddr.need"));
-    return;
-  }
-  setSearchStatus(t("newAddr.looking"));
-  try {
-    const dest = await lookupPlace(typed);
-    if (!dest) {
-      setSearchStatus(t("newAddr.none"));
-      return;
-    }
-    const start = await resolveStartInput().catch(() => null);
-    if (start) setRouteStart(start, { refetch: false });
-    selectDestination(dest);
-    els.newAddress.value = dest.name || typed;
-    showStartMarker();
-    if (!routeOrigin()) {
-      setSearchStatus(t("route.needStart"));
-      return;
-    }
-    const ok = await fetchRoute({ previewOnly: true });
-    if (ok) setSearchStatus(t("newAddr.set", { name: state.destination.name }));
-  } catch {
-    setSearchStatus(t("search.failed"));
-  }
 }
 
 async function startFromFields() {
@@ -4711,7 +5254,11 @@ async function startFromFields() {
 
 function refreshLanguageUi() {
   applyStaticI18n();
-  els.radiusReadout.textContent = `${state.settings.defaultRadius} ${t("unit.m")}`;
+  speedState.listedKey = "";
+  speedState.panelKey = "";
+  renderTravelSpeed();
+  scheduleStreetSpeeds();
+  els.radiusReadout.textContent = formatDistance(state.settings.defaultRadius, { precise: true });
   if (state.editingId) {
     els.formTitle.textContent = t("form.editTitle");
     els.saveBtn.textContent = t("form.update");
@@ -4744,7 +5291,6 @@ function refreshLanguageUi() {
   renderArrival(activeMatches(effectivePosition()));
   updateNavigation();
   if (!state.destination) setSearchStatus(t("search.hint"));
-  renderPittsburghCityControls();
 }
 
 els.langSelect.addEventListener("change", () => {
@@ -4758,7 +5304,10 @@ els.addressSearch.addEventListener("input", () => {
   clearTimeout(searchTimer);
   if (searchAbort) searchAbort.abort();
   els.searchResults.dataset.stale = "1";
-  if (els.newAddress) els.newAddress.value = "";
+  addrPin.editingId = null;
+  addrPin.dismissed = "";
+  setAddrPinStatus("");
+  renderAddressPin();
   searchTimer = setTimeout(() => runSearch(els.addressSearch.value), 320);
 });
 
@@ -4768,14 +5317,6 @@ els.addressSearch.addEventListener("keydown", (event) => {
   clearTimeout(searchTimer);
   submitSearchField(els.addressSearch, els.searchResults, (place) => selectDestination(place));
 });
-
-els.newAddress.addEventListener("keydown", (event) => {
-  if (event.key !== "Enter") return;
-  event.preventDefault();
-  goToNewAddress();
-});
-
-els.newAddressGo.addEventListener("click", () => goToNewAddress());
 
 els.avoidSearch.addEventListener("input", () => {
   clearTimeout(avoidSearchTimer);
@@ -4798,7 +5339,10 @@ els.avoidCurrent.addEventListener("click", () => {
   if (state.closing) finishClosureMark();
   else startClosureMark(els.avoidSearch.value.trim());
 });
-els.avoidClosed.addEventListener("click", () => avoidThisStreet());
+els.avoidClosed.addEventListener("click", () => startClosureMark());
+closureUi.open.addEventListener("click", () => startClosureMark());
+closureUi.ahead.addEventListener("click", () => avoidThisStreet());
+closureUi.undo.addEventListener("click", () => undoClosurePoint());
 els.avoidFinish.addEventListener("click", () => finishClosureMark());
 els.avoidCancel.addEventListener("click", () => cancelClosureMark());
 
@@ -4821,6 +5365,7 @@ els.clearDest.addEventListener("click", clearDestination);
 els.saveDest.addEventListener("click", () => {
   if (!state.destination) return;
   els.name.value = state.destination.name.slice(0, 80);
+  addrPin.field.value = (state.destination.address || state.destination.name).slice(0, 160);
   setDraft(state.destination.lat, state.destination.lng);
   showFormMessage(t("form.destCopied"), "good");
   els.form.scrollIntoView({ block: "nearest" });
@@ -4872,26 +5417,34 @@ els.simRejoin.addEventListener("click", () => rejoinSimRoute());
 els.navSimDeviate.addEventListener("click", () => leaveSimRoute());
 els.navSimRejoin.addEventListener("click", () => rejoinSimRoute());
 
-map.on("dragstart", () => {
-  if (!state.nav.active) return;
-  state.nav.follow = false;
-  clearTimeout(followResumeTimer);
-});
-
-map.on("dragend", () => {
-  if (state.nav.active && !state.nav.follow) scheduleFollowResume();
-});
+map.on("dragstart", pauseFollow);
+map.on("dblclick", pauseFollow);
+map._controlContainer.addEventListener("click", (event) => {
+  if (event.target.closest(".leaflet-control-zoom")) pauseFollow();
+}, true);
 
 map.on("moveend", () => {
-  ensurePittsburghCityControls();
+  scheduleStreetSpeeds();
+  if (routeLine && state.nav.route?.controls) drawRouteControls(state.nav.route);
   refreshVisibleAddresses();
 });
 
-ensurePittsburghCityControls();
 refreshVisibleAddresses();
 
-els.form.addEventListener("submit", (event) => {
+els.form.addEventListener("submit", async (event) => {
   event.preventDefault();
+  const typedAddress = addrPin.field.value.trim();
+  if (typedAddress.length >= 3 && (!els.lat.value.trim() || !els.lng.value.trim())) {
+    showFormMessage(t("newAddr.looking"), "");
+    els.saveBtn.disabled = true;
+    const found = await searchPlaces(typedAddress, { explicit: true }).then((list) => list[0]).catch(() => null);
+    els.saveBtn.disabled = false;
+    if (!found) {
+      showFormMessage(t("newAddr.none"), "");
+      return;
+    }
+    setDraft(found.lat, found.lng, { pan: false });
+  }
   const result = readForm();
   if (result.error) {
     showFormMessage(result.error, "");
@@ -4928,9 +5481,9 @@ els.useGps.addEventListener("click", async () => {
   syncArmUi();
   setDraft(state.gps.lat, state.gps.lng);
   if (state.gps.accuracy > 80) {
-    showFormMessage(t("form.gpsWeak", { n: Math.round(state.gps.accuracy) }), "warn");
+    showFormMessage(t("form.gpsWeak", { n: formatDistance(state.gps.accuracy, { precise: true }) }), "warn");
   } else {
-    showFormMessage(t("form.gpsSet", { n: Math.round(state.gps.accuracy) }), "good");
+    showFormMessage(t("form.gpsSet", { n: formatDistance(state.gps.accuracy, { precise: true }) }), "good");
   }
 });
 
@@ -4952,7 +5505,7 @@ els.lng.addEventListener("change", syncDraftFromInputs);
 
 els.defaultRadius.addEventListener("input", () => {
   state.settings.defaultRadius = Number(els.defaultRadius.value);
-  els.radiusReadout.textContent = `${state.settings.defaultRadius} ${t("unit.m")}`;
+  els.radiusReadout.textContent = formatDistance(state.settings.defaultRadius, { precise: true });
   persist();
   renderList();
   refreshPositionUi();
@@ -4975,6 +5528,8 @@ els.placeList.addEventListener("click", (event) => {
   } else if (action === "navigate") {
     selectDestination({
       name: place.name,
+      address: place.address || "",
+      placeId: place.id,
       lat: place.lat,
       lng: place.lng,
       source: "saved",
@@ -5011,16 +5566,13 @@ els.stopPreview.addEventListener("click", () => {
 });
 
 els.recenter.addEventListener("click", () => {
+  if (state.nav.active && (state.gps || state.nav.route)) {
+    resumeFollow();
+    return;
+  }
   const pos = state.nav.active ? state.gps : (state.preview || state.gps);
   if (!pos) {
     showFormMessage(gpsMessage() || t("gps.none"), "");
-    return;
-  }
-  if (state.nav.active) {
-    state.nav.follow = true;
-    clearTimeout(followResumeTimer);
-    const vehicle = vehiclePosition() || pos;
-    keepRouteInView(vehicle.lat, vehicle.lng, true);
     return;
   }
   map.setView([pos.lat, pos.lng], Math.max(map.getZoom(), 16));
@@ -5038,7 +5590,10 @@ map.on("click", (event) => {
     addClosurePoint(event.latlng);
     return;
   }
-  if (!state.armed) return;
+  if (!state.armed) {
+    showStreetSpeedAt(event.latlng);
+    return;
+  }
   setDraft(event.latlng.lat, event.latlng.lng);
   state.armed = false;
   syncArmUi();
@@ -5084,7 +5639,7 @@ syncAppViewport();
 
 window.addEventListener("resize", () => {
   map.invalidateSize();
-  if (!routeLine || state.nav.active) return;
+  if (!routeLine || state.nav.active || state.closing) return;
   const bounds = routeLine.getBounds();
   if (state.destination) bounds.extend([state.destination.lat, state.destination.lng]);
   if (state.routeStart) bounds.extend([state.routeStart.lat, state.routeStart.lng]);
@@ -5102,7 +5657,7 @@ syncPanelToggle();
 load();
 state.settings.voice = true;
 els.defaultRadius.value = String(state.settings.defaultRadius);
-els.radiusReadout.textContent = `${state.settings.defaultRadius} ${t("unit.m")}`;
+els.radiusReadout.textContent = formatDistance(state.settings.defaultRadius, { precise: true });
 els.voiceToggle.checked = true;
 syncVoiceButton();
 els.routeProvider.value = state.settings.provider;
@@ -5117,5 +5672,748 @@ if (state.places.length) {
   const bounds = L.latLngBounds(state.places.map((place) => [place.lat, place.lng]));
   map.fitBounds(bounds.pad(0.4), { maxZoom: 16 });
 }
+function usesMph(lat, lng) {
+  return lat > 24 && lat < 49.4 && lng > -125 && lng < -66.9;
+}
+
+function speedFromKmh(kmh, lat, lng) {
+  return usesMph(lat, lng) ? Math.max(5, Math.round(kmh / 1.609344 / 5) * 5) : Math.round(kmh);
+}
+
+function speedUnit(lat, lng) {
+  return usesMph(lat, lng) ? t("speed.mph") : t("speed.kmh");
+}
+
+function estimateSpeed(roadClass, use, lat, lng) {
+  const kind = String(roadClass || "").replace("_link", "");
+  const mph = usesMph(lat, lng);
+  const table = mph
+    ? { motorway: 55, trunk: 45, primary: 35, secondary: 35, tertiary: 30, unclassified: 25, residential: 25, living_street: 15, service_other: 15, service: 15 }
+    : { motorway: 110, trunk: 90, primary: 70, secondary: 60, tertiary: 50, unclassified: 50, residential: 30, living_street: 20, service_other: 20, service: 20 };
+  let value = table[kind] || (mph ? 25 : 40);
+  const inPittsburgh = lat > 40.37 && lat < 40.5 && lng > -80.09 && lng < -79.87;
+  if (inPittsburgh && !["motorway", "trunk"].includes(kind)) value = Math.min(value, 25);
+  if (use === "ramp" || use === "turn_channel" || String(roadClass).endsWith("_link")) value = Math.max(mph ? 25 : 40, value - (mph ? 15 : 20));
+  if (["alley", "driveway", "parking_aisle", "drive_through"].includes(use)) value = mph ? 10 : 15;
+  if (use === "living_street") value = mph ? 15 : 20;
+  return value;
+}
+
+function parseMaxspeed(raw, lat, lng) {
+  const text = String(raw || "").trim().toLowerCase();
+  const match = text.match(/^(\d+(?:\.\d+)?)\s*(mph|km\/h|kmh)?$/);
+  if (!match) return null;
+  const value = Number(match[1]);
+  if (!value) return null;
+  const kmh = match[2] === "mph" ? value * 1.609344 : value;
+  return speedFromKmh(kmh, lat, lng);
+}
+
+function encodePolyline6(coords) {
+  let out = "";
+  let prevLat = 0;
+  let prevLng = 0;
+  const push = (value) => {
+    let v = value < 0 ? ~(value << 1) : value << 1;
+    while (v >= 0x20) {
+      out += String.fromCharCode((0x20 | (v & 0x1f)) + 63);
+      v >>= 5;
+    }
+    out += String.fromCharCode(v + 63);
+  };
+  for (const [lat, lng] of coords) {
+    const a = Math.round(lat * 1e6);
+    const b = Math.round(lng * 1e6);
+    push(a - prevLat);
+    push(b - prevLng);
+    prevLat = a;
+    prevLng = b;
+  }
+  return out;
+}
+
+async function traceRouteEdges(shape, match) {
+  const response = await fetch("https://valhalla1.openstreetmap.de/trace_attributes", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      encoded_polyline: shape,
+      costing: "auto",
+      shape_match: match,
+      filters: {
+        attributes: ["edge.speed_limit", "edge.names", "edge.road_class", "edge.use", "edge.begin_shape_index", "edge.end_shape_index", "edge.bridge", "edge.tunnel", "edge.traffic_signal", "node.traffic_signal", "node.stop_impact", "node.intersecting_edge.road_class", "node.intersecting_edge.use", "shape"],
+        action: "include",
+      },
+    }),
+    signal: AbortSignal.timeout ? AbortSignal.timeout(20000) : undefined,
+  });
+  const data = await response.json();
+  if (!Array.isArray(data.edges) || !data.edges.length) throw new Error("no edges");
+  return data;
+}
+
+async function fetchRouteSpeedEdges(route) {
+  const total = route.cum[route.cum.length - 1] || 0;
+  const chunkSize = 150000;
+  const edges = [];
+  let start = 0;
+  while (start < route.coords.length - 1) {
+    let end = start + 1;
+    while (end < route.coords.length - 1 && route.cum[end] - route.cum[start] < chunkSize) end += 1;
+    const whole = start === 0 && end === route.coords.length - 1;
+    const shape = whole && route.shape ? route.shape : encodePolyline6(route.coords.slice(start, end + 1));
+    let data;
+    try {
+      data = await traceRouteEdges(shape, route.shape ? "edge_walk" : "map_snap");
+    } catch (error) {
+      if (!route.shape) throw error;
+      data = await traceRouteEdges(shape, "map_snap");
+    }
+    const traced = data.shape ? decodePolyline(data.shape, 6) : route.coords.slice(start, end + 1);
+    const tracedCum = cumulativeDistances(traced);
+    const tracedTotal = tracedCum[tracedCum.length - 1] || 1;
+    const span = (route.cum[end] - route.cum[start]) || total;
+    const toAlong = (index) => route.cum[start] + ((tracedCum[index] || 0) / tracedTotal) * span;
+    for (const edge of data.edges) {
+      const [lat, lng] = traced[edge.begin_shape_index] || traced[0];
+      const limit = Number(edge.speed_limit);
+      const known = Number.isFinite(limit) && limit > 0 && limit < 250;
+      const names = Array.isArray(edge.names) ? edge.names : [];
+      edges.push({
+        from: toAlong(edge.begin_shape_index),
+        to: toAlong(edge.end_shape_index),
+        names,
+        name: names[0] || "",
+        ramp: edge.use === "ramp",
+        roadClass: edge.road_class,
+        use: edge.use,
+        grade: Boolean(edge.bridge || edge.tunnel),
+        edgeSignal: Boolean(edge.traffic_signal),
+        nodeSignal: Boolean(edge.end_node?.traffic_signal),
+        impact: edge.end_node?.stop_impact || 0,
+        crossing: (edge.end_node?.intersecting_edges || [])
+          .filter((other) => ["road", "ramp", "turn_channel", "living_street"].includes(other.use))
+          .map((other) => other.road_class),
+        speed: known ? speedFromKmh(limit, lat, lng) : estimateSpeed(edge.road_class, edge.use, lat, lng),
+        estimated: !known,
+        lat,
+        lng,
+      });
+    }
+    start = end;
+  }
+  return edges;
+}
+
+function loadRouteEdges(route) {
+  if (!route.edgesPromise) {
+    route.edgesPromise = fetchRouteSpeedEdges(route).catch((error) => {
+      route.edgesPromise = null;
+      throw error;
+    });
+  }
+  return route.edgesPromise;
+}
+
+function sameSpeedStreet(a, b) {
+  return Boolean(a && b && a.names.some((name) => b.names.includes(name)));
+}
+
+function mergeSpeedEdges(edges) {
+  for (let i = 0; i < edges.length; i += 1) {
+    const edge = edges[i];
+    if (!edge.estimated || !edge.name) continue;
+    let donor = null;
+    for (let j = i - 1; j >= 0 && sameSpeedStreet(edges[j], edge); j -= 1) {
+      if (!edges[j].estimated) { donor = edges[j]; break; }
+    }
+    if (!donor) {
+      for (let j = i + 1; j < edges.length && sameSpeedStreet(edges[j], edge); j += 1) {
+        if (!edges[j].estimated) { donor = edges[j]; break; }
+      }
+    }
+    if (donor) {
+      edge.speed = donor.speed;
+      edge.estimated = false;
+    }
+  }
+  const merged = [];
+  for (const edge of edges) {
+    const last = merged[merged.length - 1];
+    const same = last && (sameSpeedStreet(last, edge) || (!last.name && !edge.name && last.ramp === edge.ramp));
+    if (same && last.speed === edge.speed && last.estimated === edge.estimated) {
+      last.to = edge.to;
+      continue;
+    }
+    if (last && !edge.name && edge.to - edge.from < 30) {
+      last.to = edge.to;
+      continue;
+    }
+    merged.push({ ...edge });
+  }
+  return merged;
+}
+
+async function loadRouteSpeeds(route) {
+  if (!route || state.settings.mode === "foot" || state.settings.provider === "mock") return;
+  if (route.speeds || route.speedsLoading) {
+    renderRouteSpeedList();
+    return;
+  }
+  route.speedsLoading = true;
+  route.speedsFailed = false;
+  renderRouteSpeedList();
+  try {
+    route.speeds = mergeSpeedEdges(await loadRouteEdges(route));
+  } catch {
+    route.speedsFailed = true;
+  } finally {
+    route.speedsLoading = false;
+  }
+  if (state.nav.route !== route) return;
+  renderRouteSpeedList();
+  scheduleStreetSpeeds();
+  if (state.nav.active && route.speeds) {
+    const guide = state.gps || state.routeStart;
+    if (guide) renderSpeedPanel(route, nearestOnRoute(guide.lat, guide.lng, route.coords, route.cum));
+  }
+}
+
+function speedStreetName(item) {
+  return item.name || (item.ramp ? t("speed.ramp") : t("speed.unnamed"));
+}
+
+function speedText(item) {
+  return `${item.estimated ? "~" : ""}${item.speed} ${speedUnit(item.lat, item.lng)}`;
+}
+
+function renderRouteSpeedList() {
+  const route = state.nav.route;
+  const show = Boolean(route && state.settings.mode !== "foot" && (route.speeds || route.speedsLoading || route.speedsFailed));
+  speedUi.box.hidden = !show;
+  if (!show) return;
+  const key = `${currentLang}:${route.speeds ? "ready" : route.speedsLoading ? "loading" : "failed"}`;
+  if (speedState.listedRoute === route && speedState.listedKey === key) return;
+  speedState.listedRoute = route;
+  speedState.listedKey = key;
+  speedUi.list.replaceChildren();
+  if (!route.speeds) {
+    speedUi.title.textContent = t(route.speedsLoading ? "speed.loading" : "speed.unavailable");
+    return;
+  }
+  const rows = route.speeds.filter((item) => item.to - item.from >= 40 || route.speeds.length < 4);
+  const shown = rows.length ? rows : route.speeds;
+  speedUi.title.textContent = t("speed.list", { n: shown.length });
+  for (const item of shown) {
+    const row = document.createElement("li");
+    const button = document.createElement("button");
+    button.type = "button";
+    const name = document.createElement("span");
+    name.textContent = speedStreetName(item);
+    const meta = document.createElement("small");
+    meta.textContent = [formatDistance(item.to - item.from), item.estimated ? t("speed.estimated") : ""].filter(Boolean).join(" · ");
+    name.append(meta);
+    const badge = document.createElement("b");
+    badge.className = item.estimated ? "speed-badge estimated" : "speed-badge";
+    badge.textContent = speedText(item);
+    button.append(name, badge);
+    button.addEventListener("click", () => {
+      const mid = pointAlongRoute(route, (item.from + item.to) / 2);
+      map.setView([mid.lat, mid.lng], 17);
+    });
+    row.append(button);
+    speedUi.list.append(row);
+  }
+}
+
+function measureTravelSpeed(fix, time) {
+  const accuracy = Math.max(3, Number(fix.accuracy) || 50);
+  const samples = travelSpeed.samples.filter((sample) => time - sample.time <= 8000);
+  samples.push({ lat: fix.lat, lng: fix.lng, accuracy, time });
+  travelSpeed.samples = samples;
+  let mps;
+  if (Number.isFinite(fix.speed) && fix.speed >= 0) {
+    mps = fix.speed;
+  } else {
+    const first = samples.find((sample) => time - sample.time <= 5000) || samples[0];
+    const seconds = (time - first.time) / 1000;
+    if (seconds < 1.5) {
+      if (travelSpeed.mps == null) setTravelSpeed(0);
+      return;
+    }
+    const moved = distanceMeters(first.lat, first.lng, fix.lat, fix.lng);
+    const noise = Math.max(4, Math.min(accuracy, first.accuracy));
+    mps = moved > noise ? moved / seconds : 0;
+    if (mps > 70) return;
+  }
+  if (mps < 0.5) mps = 0;
+  const previous = travelSpeed.mps;
+  if (previous != null && mps > 0 && previous > 0 && Date.now() - travelSpeed.at < 4000) mps = previous * 0.3 + mps * 0.7;
+  setTravelSpeed(mps);
+}
+
+function setTravelSpeed(mps) {
+  travelSpeed.mps = Number.isFinite(mps) ? Math.max(0, mps) : 0;
+  travelSpeed.at = Date.now();
+  clearTimeout(travelSpeed.timer);
+  if (travelSpeed.mps > 0 && !state.sim.active) {
+    travelSpeed.timer = setTimeout(() => setTravelSpeed(0), 8000);
+  }
+  renderTravelSpeed();
+}
+
+function renderTravelSpeed() {
+  const gps = state.gps;
+  const limit = speedState.limit;
+  const showMeter = Boolean(gps) && travelSpeed.mps != null;
+  speedUi.meter.hidden = !showMeter;
+  speedUi.sign.hidden = !limit;
+  speedUi.panel.hidden = !showMeter && !limit;
+  if (!showMeter) return;
+  const { lat, lng } = limit || gps;
+  const mph = usesMph(lat, lng);
+  const value = travelSpeed.mps * (mph ? 2.236936 : 3.6);
+  const shown = value > 0 && value < 10 && state.settings.mode === "foot" ? value.toFixed(1) : String(Math.round(value));
+  const unit = speedUnit(lat, lng);
+  speedUi.meterValue.textContent = shown;
+  speedUi.meterUnit.textContent = unit;
+  speedUi.meter.setAttribute("aria-label", t("speed.yours", { speed: `${shown} ${unit}` }));
+  speedUi.meter.classList.toggle("over", Boolean(limit) && value > limit.speed + 3);
+}
+
+function clearSpeedLimit() {
+  speedState.limit = null;
+  speedState.panelKey = "";
+  renderTravelSpeed();
+}
+
+function renderSpeedPanel(route, proj) {
+  const speeds = route?.speeds;
+  if (!state.nav.active || state.settings.mode === "foot" || !speeds?.length || proj.distance > 60) {
+    clearSpeedLimit();
+    return;
+  }
+  const item = speeds.find((entry) => proj.along <= entry.to) || speeds[speeds.length - 1];
+  speedState.limit = item;
+  renderTravelSpeed();
+  const key = `${currentLang}|${item.name}|${item.speed}|${item.estimated}`;
+  if (key === speedState.panelKey) return;
+  speedState.panelKey = key;
+  speedUi.value.textContent = `${item.estimated ? "~" : ""}${item.speed}`;
+  speedUi.unit.textContent = speedUnit(item.lat, item.lng);
+  speedUi.sign.classList.toggle("estimated", item.estimated);
+}
+
+function scheduleStreetSpeeds() {
+  if (speedState.timer) return;
+  speedState.timer = setTimeout(() => {
+    speedState.timer = 0;
+    refreshStreetSpeeds();
+  }, 500);
+}
+
+function loadSpeedTile(x, y) {
+  const key = `${x}:${y}`;
+  if (speedTiles.has(key)) return speedTiles.get(key);
+  const size = 0.01;
+  const box = [x * size, y * size, (x + 1) * size, (y + 1) * size].map((v) => v.toFixed(4)).join(",");
+  const query = `[out:json][timeout:15];way["highway"~"^(motorway|trunk|primary|secondary|tertiary|unclassified|residential|living_street)(_link)?$"](${box});out tags geom;`;
+  const promise = (async () => {
+    for (const endpoint of ["https://overpass-api.de/api/interpreter", "https://maps.mail.ru/osm/tools/overpass/api/interpreter"]) {
+      try {
+        const response = await fetch(endpoint, {
+          method: "POST",
+          headers: { "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8" },
+          body: `data=${encodeURIComponent(query)}`,
+          signal: AbortSignal.timeout ? AbortSignal.timeout(15000) : undefined,
+        });
+        if (!response.ok) continue;
+        const data = await response.json();
+        const streets = (data.elements || []).filter((way) => way.geometry?.length > 1).map((way) => {
+          const tags = way.tags || {};
+          const line = way.geometry.map((p) => ({ lat: p.lat, lng: p.lon }));
+          const { lat, lng } = line[0];
+          const known = parseMaxspeed(tags.maxspeed || tags["maxspeed:forward"] || tags["maxspeed:backward"], lat, lng);
+          return {
+            id: way.id,
+            line,
+            lat,
+            lng,
+            name: tags.name || tags.ref || "",
+            ramp: tags.highway.endsWith("_link"),
+            speed: known || estimateSpeed(tags.highway, tags.highway.endsWith("_link") ? "ramp" : "", lat, lng),
+            estimated: !known,
+          };
+        });
+        const knownByName = new Map();
+        for (const street of streets) if (!street.estimated && street.name) knownByName.set(street.name, street.speed);
+        for (const street of streets) {
+          if (street.estimated && knownByName.has(street.name)) {
+            street.speed = knownByName.get(street.name);
+            street.estimated = false;
+          }
+        }
+        return streets;
+      } catch {
+        // Try the next mirror.
+      }
+    }
+    throw new Error("street speeds unavailable");
+  })().catch((error) => {
+    speedTiles.delete(key);
+    speedState.retryAt = Date.now() + 20000;
+    throw error;
+  });
+  speedTiles.set(key, promise);
+  if (speedTiles.size > 40) speedTiles.delete(speedTiles.keys().next().value);
+  return promise;
+}
+
+function speedPopup(item) {
+  return `<strong>${escapeHtml(speedStreetName(item))}</strong><br>${escapeHtml(speedText(item))} · ${escapeHtml(t(item.estimated ? "speed.estimated" : "speed.posted"))}`;
+}
+
+function addSpeedLabel(lat, lng, item, onRoute) {
+  const marker = L.marker([lat, lng], {
+    icon: L.divIcon({
+      className: "speed-label-icon",
+      html: `<span class="speed-label${item.estimated ? " estimated" : ""}${onRoute ? " on-route" : ""}">${item.estimated ? "~" : ""}${item.speed}</span>`,
+      iconSize: [30, 22],
+      iconAnchor: [15, 11],
+    }),
+    pane: "speedPane",
+    keyboard: false,
+    zIndexOffset: onRoute ? 680 : 500,
+    interactive: false,
+  });
+  speedLayer.addLayer(marker);
+}
+
+async function refreshStreetSpeeds() {
+  const request = ++speedState.request;
+  const zoom = map.getZoom();
+  const bounds = map.getBounds();
+  const route = routeLine ? state.nav.route : null;
+  const wantStreets = speedState.enabled && !state.nav.active && zoom >= 15;
+  let streets = [];
+  if (wantStreets && Date.now() >= speedState.retryAt) {
+    const tiles = [];
+    for (let x = Math.floor(bounds.getSouth() / 0.01); x <= Math.floor(bounds.getNorth() / 0.01); x += 1) {
+      for (let y = Math.floor(bounds.getWest() / 0.01); y <= Math.floor(bounds.getEast() / 0.01); y += 1) tiles.push([x, y]);
+    }
+    if (tiles.length <= 9) {
+      const results = await Promise.allSettled(tiles.map(([x, y]) => loadSpeedTile(x, y)));
+      if (request !== speedState.request) return;
+      const unique = new Map();
+      for (const result of results) {
+        if (result.status === "fulfilled") for (const street of result.value) unique.set(street.id, street);
+      }
+      streets = [...unique.values()];
+    }
+  }
+  speedState.streets = streets;
+  speedLayer.clearLayers();
+  if (!speedState.enabled) return;
+
+  const placed = [];
+  const gap = zoom >= 17 ? 70 : 60;
+  const free = (lat, lng, spacing) => {
+    const point = map.latLngToContainerPoint([lat, lng]);
+    if (placed.some((other) => Math.abs(other.x - point.x) < spacing && Math.abs(other.y - point.y) < spacing * 0.7)) return false;
+    placed.push(point);
+    return true;
+  };
+
+  if (route && !state.nav.active) {
+    for (const end of [route.coords[0], route.coords[route.coords.length - 1]]) placed.push(map.latLngToContainerPoint(end));
+  }
+  if (route?.speeds && state.settings.mode !== "foot") {
+    const minAlong = state.nav.active ? (state.nav.progress?.along || 0) + 25 : 0;
+    const view = bounds.pad(0.3);
+    for (const item of route.speeds) {
+      if (item.to < minAlong) continue;
+      const length = item.to - item.from;
+      let along = item.from + length / 2;
+      if (state.nav.active) {
+        const first = item.from + Math.min(40, length / 2);
+        along = minAlong <= first ? first : first + Math.ceil((minAlong - first) / 250) * 250;
+      }
+      if (along > item.to) continue;
+      const point = pointAlongRoute(route, along);
+      if (view.contains([point.lat, point.lng]) && free(point.lat, point.lng, gap)) addSpeedLabel(point.lat, point.lng, item, true);
+    }
+  }
+
+  const named = new Set();
+  const ordered = streets.filter((street) => street.name).sort((a, b) => Number(a.estimated) - Number(b.estimated) || b.line.length - a.line.length);
+  for (const street of ordered) {
+    if (placed.length > 80) break;
+    const label = `${street.name}|${street.speed}`;
+    if (named.has(label)) continue;
+    const visible = street.line.filter((p) => bounds.contains([p.lat, p.lng]));
+    if (!visible.length) continue;
+    const index = Math.min(street.line.length - 2, street.line.indexOf(visible[Math.floor(visible.length / 2)]));
+    const a = street.line[index];
+    const b = street.line[index + 1];
+    const lat = (a.lat + b.lat) / 2;
+    const lng = (a.lng + b.lng) / 2;
+    if (!bounds.contains([lat, lng]) || !free(lat, lng, gap)) continue;
+    named.add(label);
+    addSpeedLabel(lat, lng, street, false);
+  }
+}
+
+function showStreetSpeedAt(latlng) {
+  if (!speedState.enabled || state.nav.active) return;
+  const metersPerPixel = (40075016 * Math.cos((latlng.lat * Math.PI) / 180)) / 2 ** (map.getZoom() + 8);
+  const reach = Math.max(12, metersPerPixel * 14);
+  const route = routeLine ? state.nav.route : null;
+  if (route?.speeds) {
+    const proj = nearestOnRoute(latlng.lat, latlng.lng, route.coords, route.cum);
+    if (proj.distance <= reach) {
+      const item = route.speeds.find((entry) => proj.along <= entry.to) || route.speeds[route.speeds.length - 1];
+      L.popup().setLatLng(latlng).setContent(speedPopup(item)).openOn(map);
+      return;
+    }
+  }
+  let best = null;
+  let bestDistance = reach;
+  for (const street of speedState.streets) {
+    const hit = closestPointOnLine(latlng.lat, latlng.lng, street.line);
+    if (hit && hit.distance < bestDistance) {
+      best = street;
+      bestDistance = hit.distance;
+    }
+  }
+  if (best) L.popup().setLatLng(latlng).setContent(speedPopup(best)).openOn(map);
+}
+
+speedState.enabled = state.settings.speeds !== false;
+speedUi.toggle.checked = speedState.enabled;
+speedUi.toggle.addEventListener("change", () => {
+  speedState.enabled = speedUi.toggle.checked;
+  state.settings.speeds = speedState.enabled;
+  persist();
+  refreshStreetSpeeds();
+});
+scheduleStreetSpeeds();
+
+function pinAddressTokens(text) {
+  return cleanAddressQuery(text)
+    .toLowerCase()
+    .replace(/[أإآ]/g, "ا")
+    .replace(/ة/g, "ه")
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .trim()
+    .split(" ")
+    .filter(Boolean)
+    .map((word) => ADDRESS_WORDS[word] || word);
+}
+
+function splitAddress(text) {
+  const tokens = pinAddressTokens(text);
+  const types = ["street", "avenue", "road", "drive", "boulevard", "lane", "court", "place", "parkway", "highway", "circle", "terrace", "square", "way", "trail", "alley"];
+  const noise = ["pa", "pennsylvania", "usa", "us", "united", "states", "america", "city", "of", "the", "borough", "township", "twp", "municipality", "county", "greater", "apt", "unit", "suite"];
+  let cut = tokens.findIndex((word, i) => i >= 2 && types.includes(word));
+  const typed = cut >= 0;
+  if (cut < 0) {
+    const first = cleanAddressQuery(text).split(",")[0];
+    cut = pinAddressTokens(first).length - 1;
+  } else if (["north", "south", "east", "west"].includes(tokens[cut + 1])) {
+    cut += 1;
+  }
+  const street = tokens.slice(0, cut + 1);
+  const rest = tokens.slice(cut + 1).filter((word) => !noise.includes(word) && !/^\d{5}$/.test(word));
+  return { tokens, street, rest, typed, numbered: /^\d+[a-z]?$/.test(tokens[0] || "") };
+}
+
+function addressesMatch(a, b) {
+  if (!a || !b) return false;
+  const left = splitAddress(a);
+  const right = splitAddress(b);
+  if (!left.tokens.length || !right.tokens.length) return false;
+  if (left.tokens.join(" ") === right.tokens.join(" ")) return true;
+  if (!left.numbered || !right.numbered) return false;
+  if (left.street.join(" ") !== right.street.join(" ")) {
+    const [shorter, longer] = left.tokens.length <= right.tokens.length ? [left, right] : [right, left];
+    return !shorter.typed && !longer.typed && shorter.tokens.length >= 2 && !shorter.rest.length
+      && shorter.tokens.every((word, i) => longer.tokens[i] === word);
+  }
+  if (!left.rest.length || !right.rest.length) return true;
+  const shared = left.rest.filter((word) => right.rest.includes(word));
+  const generic = ["north", "south", "east", "west", "upper", "lower", "new", "mount", "mt"];
+  return shared.some((word) => !generic.includes(word)) || (shared.length > 0 && (shared.length === left.rest.length || shared.length === right.rest.length));
+}
+
+function placeMatchesAddress(place, text) {
+  if (addressesMatch(place.address, text)) return true;
+  if (!addressesMatch(place.name, text)) return false;
+  return !place.address || !splitAddress(place.name).numbered;
+}
+
+function placesForAddress(text) {
+  if (String(text || "").trim().length < 3) return [];
+  return state.places.filter((place) => placeMatchesAddress(place, text));
+}
+
+function destinationAddress(dest) {
+  const name = dest.name || dest.title || "";
+  if (!dest.subtitle || dest.source === "saved" || dest.source === "gps") return name;
+  const extra = String(dest.subtitle).split(" · ").filter((part) => part && part !== t("search.address") && part !== t("search.coordinates") && part !== t("search.approximate") && !/ County$/.test(part));
+  return [name, ...extra].join(", ").replace(/\bCity Of /i, "").slice(0, 160);
+}
+
+function placesForDestination(dest) {
+  if (!dest) return [];
+  const target = dest.address || dest.name;
+  const targetNumber = splitAddress(target).numbered ? splitAddress(target).tokens[0] : "";
+  return state.places.filter((place) => {
+    if (dest.placeId && place.id === dest.placeId) return true;
+    const distance = distanceMeters(place.lat, place.lng, dest.lat, dest.lng);
+    const stored = place.address || place.name;
+    const parsed = splitAddress(stored);
+    if (distance < 1500 && placeMatchesAddress(place, target)) return true;
+    const otherNumber = parsed.numbered && targetNumber && parsed.tokens[0] !== targetNumber;
+    if (distance < 1500 && !otherNumber && dest.typed && placeMatchesAddress(place, dest.typed)) return true;
+    if (otherNumber) return false;
+    return distance <= (place.address ? 12 : 30);
+  });
+}
+
+function currentAddressText() {
+  return els.addressSearch.value.trim();
+}
+
+function addressPinContext() {
+  const text = currentAddressText();
+  const dest = state.destination;
+  if (dest && (text === dest.name || !text)) {
+    return { text: dest.address || dest.name, dest, matches: placesForDestination(dest) };
+  }
+  if (text.length < 3 || text === addrPin.dismissed) return null;
+  return { text, dest: null, matches: placesForAddress(text) };
+}
+
+function setAddrPinStatus(text) {
+  addrPin.status.textContent = text;
+  addrPin.status.hidden = !text;
+}
+
+function renderNavPin() {
+  const matches = placesForDestination(state.destination);
+  addrPin.nav.hidden = !matches.length;
+  addrPin.nav.textContent = matches.length ? t("addrPin.nav", { pin: matches.map((place) => place.pin).join(" / ") }) : "";
+}
+
+function renderAddressPin() {
+  renderNavPin();
+  const context = addressPinContext();
+  const canSave = Boolean(context && (context.dest || (context.text.length >= 5 && /\d/.test(cleanAddressQuery(context.text)))));
+  const editing = context?.matches.find((place) => place.id === addrPin.editingId) || null;
+  const show = Boolean(context && (context.matches.length || canSave));
+  addrPin.box.hidden = !show;
+  if (!show) {
+    addrPin.key = "";
+    return;
+  }
+  const key = JSON.stringify([currentLang, context.text, canSave, editing?.id, context.matches.map((p) => [p.id, p.pin, p.name, p.address])]);
+  if (key === addrPin.key) return;
+  addrPin.key = key;
+  addrPin.box.classList.toggle("has-pin", context.matches.length > 0);
+  addrPin.found.hidden = !context.matches.length;
+  addrPin.found.replaceChildren(...context.matches.map((place) => {
+    const row = document.createElement("div");
+    row.className = "address-pin-item";
+    const copy = document.createElement("div");
+    const label = document.createElement("span");
+    label.textContent = `${t("addrPin.saved")} · ${place.name}`;
+    const code = document.createElement("strong");
+    code.textContent = place.pin;
+    copy.append(label, code);
+    const edit = document.createElement("button");
+    edit.type = "button";
+    edit.className = "text-btn";
+    edit.textContent = t("addrPin.edit");
+    edit.addEventListener("click", () => {
+      addrPin.editingId = addrPin.editingId === place.id ? null : place.id;
+      addrPin.input.value = addrPin.editingId ? place.pin : "";
+      setAddrPinStatus("");
+      renderAddressPin();
+      if (addrPin.editingId) addrPin.input.focus();
+    });
+    row.append(copy, edit);
+    return row;
+  }));
+  addrPin.form.hidden = !(editing || (!context.matches.length && canSave));
+  addrPin.label.textContent = t(editing ? "addrPin.change" : "addrPin.add");
+}
+
+addrPin.form.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (addrPin.busy) return;
+  const pin = addrPin.input.value.trim().slice(0, 32);
+  const context = addressPinContext();
+  if (!context) return;
+  if (!pin) {
+    setAddrPinStatus(t("form.needPin"));
+    return;
+  }
+  const existing = context.matches.find((place) => place.id === addrPin.editingId);
+  if (existing) {
+    const before = { pin: existing.pin, updatedAt: existing.updatedAt };
+    Object.assign(existing, { pin, updatedAt: new Date().toISOString() });
+    if (!persist()) {
+      Object.assign(existing, before);
+      setAddrPinStatus(t("form.saveFailed"));
+      return;
+    }
+  } else {
+    let dest = context.dest;
+    let address = context.text;
+    if (!dest) {
+      addrPin.busy = true;
+      addrPin.save.disabled = true;
+      setAddrPinStatus(t("addrPin.saving"));
+      const found = await searchPlaces(context.text, { explicit: true }).then((list) => list[0]).catch(() => null);
+      addrPin.busy = false;
+      addrPin.save.disabled = false;
+      if (!found) {
+        setAddrPinStatus(t("newAddr.none"));
+        return;
+      }
+      selectDestination({ ...found, typed: context.text });
+      dest = state.destination;
+      const resolved = dest.address || dest.name;
+      address = addressesMatch(resolved, context.text) ? resolved : context.text;
+    }
+    const now = new Date().toISOString();
+    const place = {
+      id: crypto.randomUUID(),
+      name: String(dest.name || address).slice(0, 80),
+      address: address.slice(0, 160),
+      pin,
+      notes: "",
+      lat: dest.lat,
+      lng: dest.lng,
+      radius: null,
+      createdAt: now,
+      updatedAt: now,
+    };
+    state.places.push(place);
+    if (!persist()) {
+      state.places.pop();
+      setAddrPinStatus(t("form.saveFailed"));
+      return;
+    }
+    dest.placeId = place.id;
+  }
+  addrPin.editingId = null;
+  addrPin.input.value = "";
+  renderList();
+  refreshPositionUi();
+  setAddrPinStatus(t("addrPin.done"));
+});
+renderAddressPin();
+
 startGps();
 setTimeout(() => map.invalidateSize(), 150);

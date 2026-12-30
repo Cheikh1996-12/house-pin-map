@@ -41,7 +41,6 @@
             </select>
           </label>
         </div>
-        <h1 data-i18n="title">House PINs</h1>
         <p class="lede" data-i18n="lede">Search any address for live directions, and save a door code with the spot it belongs to. When you walk up to that spot, the PIN shows itself.</p>
       </header>
 
@@ -62,14 +61,18 @@
           </label>
         </div>
         <button type="button" id="use-gps-active" class="btn secondary use-gps-active" data-i18n="dest.useGps" hidden>Use my location</button>
-        <ul id="search-results" class="search-results"></ul>
-        <div class="new-address-field">
-          <label>
-            <span data-i18n="newAddr.label">New address</span>
-            <input id="new-address" type="search" autocomplete="street-address" placeholder="Type a full street address" data-i18n-placeholder="newAddr.placeholder">
-          </label>
-          <button type="button" id="new-address-go" class="btn secondary" data-i18n="newAddr.go">Go to this address</button>
+        <div id="address-pin" class="address-pin" hidden>
+          <div id="address-pin-found" class="address-pin-found" aria-live="polite" hidden></div>
+          <form id="address-pin-form" class="address-pin-form" hidden>
+            <label for="address-pin-input" id="address-pin-label"></label>
+            <div class="address-pin-row">
+              <input id="address-pin-input" type="text" maxlength="32" autocomplete="off" placeholder="Door or gate code" data-i18n-placeholder="form.pinPlaceholder">
+              <button type="submit" id="address-pin-save" class="btn secondary" data-i18n="addrPin.save">Save PIN</button>
+            </div>
+          </form>
+          <p id="address-pin-status" class="hint" role="status" hidden></p>
         </div>
+        <ul id="search-results" class="search-results"></ul>
         <div class="mode-row" role="group" aria-label="Travel mode" data-i18n-aria="mode.label">
           <button type="button" class="btn secondary mode-btn" data-mode="driving" aria-pressed="true" data-i18n="mode.drive">Drive</button>
           <button type="button" class="btn secondary mode-btn" data-mode="foot" aria-pressed="false" data-i18n="mode.walk">Walk</button>
@@ -82,10 +85,6 @@
           <button type="button" id="avoid-add" class="btn secondary" data-i18n="avoid.add">Use name</button>
         </div>
         <button type="button" id="avoid-current" class="btn secondary avoid-current" data-i18n="avoid.current">Mark closed on map</button>
-        <div class="avoid-draw-actions" id="avoid-draw-actions" hidden>
-          <button type="button" id="avoid-finish" class="btn primary" data-i18n="avoid.finish">Finish closure</button>
-          <button type="button" id="avoid-cancel" class="btn secondary" data-i18n="avoid.cancel">Cancel</button>
-        </div>
         <p id="avoid-hint" class="hint" data-i18n="avoid.hint">Tap the map to mark a closed stretch or area. Two taps close that segment. Extra taps draw a longer closure.</p>
         <ul id="avoid-results" class="search-results"></ul>
         <ul id="avoid-list" class="avoid-list"></ul>
@@ -94,6 +93,10 @@
         <div id="destination-card" class="destination-card" hidden>
           <p id="destination-name" class="destination-name"></p>
           <p id="destination-meta" class="hint"></p>
+          <details id="route-speeds" class="route-speeds" hidden>
+            <summary id="route-speeds-title"></summary>
+            <ol id="route-speeds-list"></ol>
+          </details>
           <div class="form-actions">
             <button type="button" id="start-nav" class="btn primary" data-i18n="nav.start">Start</button>
             <button type="button" id="save-dest" class="btn secondary" data-i18n="savePinHere">Save PIN here</button>
@@ -103,6 +106,10 @@
         <label class="voice-toggle">
           <input id="voice-toggle" type="checkbox" checked>
           <span data-i18n="voice.speak">Speak turn-by-turn directions</span>
+        </label>
+        <label class="voice-toggle">
+          <input id="speed-toggle" type="checkbox" checked>
+          <span data-i18n="speed.show">Show street speed limits on the map</span>
         </label>
         <label class="provider-row">
           <span data-i18n="route.provider">Routing service</span>
@@ -136,6 +143,11 @@
         </label>
 
         <label>
+          <span><span data-i18n="form.address">Address</span> <span class="optional" data-i18n="form.optional">optional</span></span>
+          <input id="place-address" name="place-address" type="text" maxlength="160" autocomplete="off" placeholder="Type a full street address" data-i18n-placeholder="newAddr.placeholder">
+        </label>
+
+        <label>
           <span data-i18n="form.pin">PIN</span>
           <span class="pin-field">
             <input id="pin" name="pin" type="password" maxlength="32" required autocomplete="off" placeholder="Door or gate code" data-i18n-placeholder="form.pinPlaceholder" inputmode="text">
@@ -149,8 +161,8 @@
         </label>
 
         <label>
-          <span><span data-i18n="form.radius">Custom radius</span> <span class="optional" data-i18n="form.radiusOptional">meters, optional</span></span>
-          <input id="radius" name="radius" type="number" min="10" max="500" step="5" inputmode="numeric" placeholder="Uses the default" data-i18n-placeholder="form.radiusPlaceholder">
+          <span><span data-i18n="form.radius">Custom radius</span> <span class="optional" data-i18n="form.radiusOptional">miles, optional</span></span>
+          <input id="radius" name="radius" type="number" min="0.006" max="0.31" step="0.001" inputmode="decimal" placeholder="Uses the default" data-i18n-placeholder="form.radiusPlaceholder">
         </label>
 
         <div class="coord-row">
@@ -177,9 +189,9 @@
       <section class="settings">
         <div class="settings-label">
           <h2 data-i18n="settings.distance">Detection distance</h2>
-          <output id="radius-readout" for="default-radius">50 m</output>
+          <output id="radius-readout" for="default-radius">0.031 mi</output>
         </div>
-        <input id="default-radius" type="range" min="15" max="200" step="5" value="50" aria-label="Default detection distance in meters" data-i18n-aria="settings.distanceAria">
+        <input id="default-radius" type="range" min="15" max="200" step="5" value="50" aria-label="Default detection distance in miles" data-i18n-aria="settings.distanceAria">
         <p class="hint" data-i18n="settings.hint">A house is recognized when you are inside its radius and GPS is precise enough to trust.</p>
       </section>
 
@@ -202,7 +214,9 @@
     </aside>
 
     <main class="map-wrap">
-      <div id="map" role="application" aria-label="Map of saved houses" data-i18n-aria="map.label"></div>
+      <div id="map-stage" class="map-stage">
+        <div id="map" role="application" aria-label="Map of saved houses" data-i18n-aria="map.label"></div>
+      </div>
       <div id="route-loading" class="route-loading" hidden aria-live="polite">
         <span class="route-spinner" aria-hidden="true"></span>
         <span id="route-loading-text" data-i18n="route.loading">Loading route…</span>
@@ -220,6 +234,7 @@
         <p id="nav-then" class="nav-then"></p>
         <p id="nav-remaining" class="nav-remaining"></p>
         <p id="nav-eta" class="nav-eta"></p>
+        <p id="nav-pin" class="nav-pin" hidden></p>
         <p id="nav-deviation" class="nav-deviation"></p>
         <p id="nav-countdown" class="nav-countdown" hidden></p>
         <div class="nav-actions">
@@ -242,10 +257,35 @@
       <button type="button" id="nav-reopen" class="nav-reopen" hidden data-i18n="nav.showPart">Show directions</button>
       <div id="arrival" class="arrival" hidden></div>
       <div id="announcer" class="sr-only" aria-live="assertive"></div>
+      <div id="speed-panel" class="speed-panel" hidden>
+        <div class="speed-stack">
+          <div id="speedometer" class="speedometer" hidden>
+            <strong id="speedometer-value">0</strong>
+            <span id="speedometer-unit"></span>
+          </div>
+          <div id="speed-sign" class="speed-sign">
+            <span class="speed-sign-label" data-i18n="speed.limit">SPEED LIMIT</span>
+            <strong id="speed-limit-value"></strong>
+            <span id="speed-limit-unit" class="speed-sign-unit"></span>
+          </div>
+        </div>
+      </div>
       <button type="button" id="mute-voice" class="map-btn voice-btn" hidden aria-label="Mute voice" data-i18n-aria="nav.mute">
         <span id="mute-voice-icon" aria-hidden="true">🔊</span>
       </button>
       <button type="button" id="recenter" class="map-btn" data-i18n="map.myLocation">My location</button>
+      <button type="button" id="closure-open" class="map-btn closure-open" data-i18n="avoid.open">Close a street</button>
+      <div id="avoid-draw-actions" class="closure-bar" hidden>
+        <p id="closure-status" class="closure-status" role="status"></p>
+        <div class="closure-actions">
+          <button type="button" id="avoid-finish" class="btn primary" data-i18n="avoid.finish">Close this part</button>
+          <button type="button" id="closure-undo" class="btn secondary" data-i18n="avoid.undo">Undo</button>
+          <button type="button" id="avoid-cancel" class="btn secondary" data-i18n="avoid.cancel">Cancel</button>
+        </div>
+        <button type="button" id="closure-ahead" class="btn secondary" data-i18n="avoid.ahead" hidden>Close the stretch ahead of me</button>
+        <ul id="closure-list" class="avoid-list closure-list"></ul>
+      </div>
+      <p id="closure-toast" class="closure-toast" role="status" hidden></p>
     </main>
   </div>
 
